@@ -26,13 +26,14 @@ import sys
 import urllib.request
 import threading
 import time
+from difflib import SequenceMatcher
 import traceback
 import wave
 from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "عيون"
-VERSION = "0.4.0"
+VERSION = "0.9.2"
 IS_WIN = sys.platform.startswith("win")
 
 if IS_WIN:
@@ -45,6 +46,11 @@ CONFIG_PATH = APP_DIR / "config.json"
 CACHE_DIR = APP_DIR / "tts_cache"
 
 DEFAULT_CONFIG = {
+    "gemini_key": "",
+    "gemini_model": "",
+    "privacy_mode": False,
+    "gemini_notice_done": False,
+    "chat_enabled": True,
     "voice": "ar-EG-SalmaNeural",
     "rate": "+0%",
     "volume": "+0%",
@@ -64,6 +70,7 @@ DEFAULT_CONFIG = {
     "output_gate": True,
     "autostart": True,
     "echo_unknown": True,
+    "max_command_words": 8,
     "auto_update": True,
     "update_check_hours": 6,
     "startup_delay_s": 6,
@@ -74,8 +81,19 @@ DEFAULT_CONFIG = {
 _log_lock = threading.Lock()
 
 
+KEY_SCRUB_RE = re.compile(r"(?:AIza[0-9A-Za-z_\-]{10,}|AQ\.[0-9A-Za-z_.\-]{16,})")
+
+
+def scrub(text):
+    """ممنوع أي مفتاح يتكتب في اللوج."""
+    try:
+        return KEY_SCRUB_RE.sub("AIza***", str(text))
+    except Exception:
+        return str(text)
+
+
 def log(msg):
-    line = "[%s] %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
+    line = "[%s] %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), scrub(msg))
     with _log_lock:
         try:
             APP_DIR.mkdir(parents=True, exist_ok=True)
@@ -88,6 +106,19 @@ def log(msg):
                 print(line, flush=True)
         except Exception:
             pass
+
+
+def scrub_log_file():
+    """بيمسح أي مفتاح اتكتب في اللوج بالغلط."""
+    try:
+        if not LOG_PATH.is_file():
+            return
+        raw = LOG_PATH.read_text(encoding="utf-8", errors="replace")
+        clean = scrub(raw)
+        if clean != raw:
+            LOG_PATH.write_text(clean, encoding="utf-8")
+    except Exception:
+        pass
 
 
 def load_config():
@@ -108,6 +139,15 @@ def save_config(cfg):
         APP_DIR.mkdir(parents=True, exist_ok=True)
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
+        if IS_WIN:
+            try:
+                user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+                if user:
+                    subprocess.run(["icacls", str(CONFIG_PATH), "/inheritance:r",
+                                    "/grant:r", "%s:F" % user],
+                                   capture_output=True, timeout=15)
+            except Exception as e:
+                log("config lock failed: %s" % e)
     except Exception as e:
         log("config save failed: %s" % e)
 
@@ -128,6 +168,8 @@ def normalize_ar(text):
                  ("ة", "ه"), ("ؤ", "و"), ("ئ", "ي"), ("ء", "")):
         t = t.replace(a, b)
     t = t.replace("ـ", "")
+    t = t.replace("؟", " ").replace("،", " ").replace("؛", " ").replace("٪", " ")
+    t = t.replace("«", " ").replace("»", " ").replace("ـ", " ")
     t = re.sub(r"[^\w\s\u0600-\u06FF]", " ", t)
     t = re.sub(r"\s+", " ", t)
     return t.strip().lower()
@@ -154,8 +196,32 @@ FEM_WORDS = {
     "شغليلي": "شغل لي", "شغيلي": "شغل لي", "ناديلي": "نادي لي", "هاتيلي": "هات لي",
 }
 
-FILLERS = ("لو سمحتي", "لو سمحت", "من فضلك", "يا عيون", "يا عيوني", "يا حبيبتي",
-           "يا غاليه", "يا غالية", "ممكن", "بقى", "بقي", "كده", "دلوقتي", "طب", "يا")
+VERB_CANON = ("اسكت", "افتح", "فتح", "اقفل", "قفل", "اغلق", "كمل", "وقف", "اقرا", "قول",
+              "خد", "روح", "سيب", "خليك", "خلي", "شغل", "اضغط", "دوس", "كبر", "صغر", "رجع",
+              "نادي", "هات", "املا", "سجل", "امسح", "اكتب", "جرب", "اختبر", "بطل", "اقطع",
+              "عيد", "بدل", "غير", "شوف", "اعمل", "اطفي", "سكر", "حول", "كلم", "ركز", "فكر",
+              "ساعد", "علم", "دور", "نزل", "اطلع", "قوم", "افصل", "وصل", "سمع", "اسمع", "حط",
+              "شيل", "انزل", "رجع", "واصل", "كمل", "استنى", "ابدا", "حدث", "عرض", "خفي",
+              "كرر", "اخرج", "سامح", "جرب", "حاول", "سكت", "قيف", "بحث", "صوت", "كتم",
+              "تراجع", "امسح", "اقرا")
+
+
+def _build_verb_map():
+    m = {}
+    for v in VERB_CANON:
+        m[v] = v
+        for pre in ("", "ت", "ي", "ن", "ا"):
+            for suf in ("", "ي", "ين", "وا", "و", "ت", "تي", "تو", "ه", "ها"):
+                m[pre + v + suf] = v
+    return m
+
+
+VERB_VARIANTS = _build_verb_map()
+FEM_WORDS.update(VERB_VARIANTS)
+
+FILLERS = ("لو سمحتي", "لو سمحت", "من فضلك", "بليز", "please", "يا عيون", "يا عيوني",
+           "يا حبيبتي", "يا غاليه", "يا غالية", "ممكن", "بقى", "بقي", "كده", "دلوقتي",
+           "طب", "يا", "بس")
 
 
 def fem_normalize(text):
@@ -167,27 +233,120 @@ def fem_normalize(text):
 def clean_fillers(text):
     t = text or ""
     for f in FILLERS:
+        if f == "بس" and t.strip() in ("بس", "بس كده"):
+            continue
         t = re.sub(r"(?<!\w)" + re.escape(f) + r"(?!\w)", " ", t)
-    return re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"\s+([،,.!؟:;])", r"\1", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t or (text or "").strip()
 
 
 def contains_any(text, words):
     t2 = fem_normalize(text)
-    return any(w in text or w in t2 for w in words)
+    for w in words:
+        cw = fem_normalize(normalize_ar(w))
+        if w in text or cw in t2 or (cw and cw in text):
+            return True
+    return False
 
 
 def extract_after_verb(text, verbs):
     t = fem_normalize(text)
     best = None
     for v in verbs:
-        i = t.find(v)
-        if i >= 0 and (best is None or i < best[0]):
-            best = (i, v)
+        for cand in {v, fem_normalize(normalize_ar(v))}:
+            if not cand:
+                continue
+            i = t.find(cand)
+            if i >= 0 and (best is None or i < best[0]):
+                best = (i, cand)
     if best is None:
         return ""
     rest = t[best[0] + len(best[1]):].strip()
     rest = re.sub(r"^(?:يلي|يلى|لي|لى|علي|على|بس)\s+", "", rest)
     return rest.strip()
+
+
+# ---------------------------------------------------------------- الحافظة
+
+def clip_get():
+    """نص الحافظة، أو فراغ لو مفيش."""
+    try:
+        import pyperclip
+        return (pyperclip.paste() or "").strip()
+    except Exception as e:
+        log("clipboard read failed: %s" % e)
+        return ""
+
+
+def save_clipboard(text):
+    """يحفظ نص الحافظة في ملف نصي ويرجع مساره."""
+    try:
+        base = None
+        if IS_WIN:
+            base = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Documents"
+            if not base.is_dir():
+                base = Path(os.environ.get("USERPROFILE", str(Path.home())))
+        if base is None or not base.is_dir():
+            base = APP_DIR
+        name = "eyoun-clipboard-%s.txt" % datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = base / name
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return str(path)
+    except Exception as e:
+        log("save clipboard failed: %s" % e)
+        return ""
+
+
+# ---------------------------------------------------------------- مطابقة متسامحة
+
+FUZZY_COMMANDS = (
+    "الساعة كام", "التاريخ النهارده", "اقرا الشاشة", "اقرا اللي كتبت",
+    "اقرا الحافظة", "الحافظة فيها ايه", "اكتبي اللي في الحافظة",
+    "احفظي اللي في الحافظة في ملف",
+    "ابدأي الإملاء", "وقفي الإملاء", "خلص", "اسكتي", "اقفلي عيون",
+    "اقفلي النافذة", "كبري النافذة", "صغري النافذة", "بدلي للنافذة التانية",
+    "روحي للديسكتوب", "اقفلي الكمبيوتر", "اعملي ريستارت", "سكون",
+    "اقفلي الشاشة", "تسجيل خروج",
+    "علي الصوت", "وطي الصوت", "اكتمي", "شغلي الصوت", "الصوت كام",
+    "افتحي كروم", "اقفلي كروم", "افتحي يوتيوب", "شغلي فيديو عن",
+    "اقري الفيديوهات", "وقفي الفيديو", "كملي الفيديو",
+    "ابحثي في جوجل عن", "ابحثي في يوتيوب عن",
+    "افتحي مجلد التنزيلات", "افتحي مجلد المستندات", "افتحي مجلد سطح المكتب",
+    "دوري على ملف اسمه", "مواصفات الجهاز", "اختبر الميكروفون",
+    "مساعده", "مساعده كاملة", "افتحي نافذة الكتابة", "اقري النافذة",
+    "امسحي النافذة", "تراجعي", "امسحي",
+    "إيه اللي سمعتيه", "الحافظة فيها ايه", "وضع الخصوصية", "شغلي جيميني",
+    "حطي مفتاح جيميني", "اقري المفتاح من الحافظة", "إزيك", "مين عملك",
+    "إيه نسختك", "حدثي نفسك",
+)
+
+
+def fuzzy_best(text, min_ratio=0.78, max_words=6):
+    """أقرب أمر معروف للنص اللي اتسمع. بيرجع (الأمر، نسبة التشابه) أو None."""
+    t = fem_normalize(normalize_ar(text)).strip()
+    if not t:
+        return None
+    words = t.split()
+    if len(words) > max_words:
+        return None
+    best = (None, 0.0)
+    for phrase in FUZZY_COMMANDS:
+        p = fem_normalize(normalize_ar(phrase)).strip()
+        if not p:
+            continue
+        # الأمر موجود جوه الجملة زي ما هو
+        if p == t:
+            return (phrase, 1.0)
+        if len(p.split()) >= 2 and p in t:
+            return (phrase, 0.97)
+        r = SequenceMatcher(None, t, p).ratio()
+        if r > best[1]:
+            best = (phrase, r)
+    if best[1] >= min_ratio:
+        return best
+    return None
 
 
 # ---------------------------------------------------------------- numbers
@@ -576,42 +735,81 @@ def speak_blocking_simple(text):
 
 
 class Speaker(threading.Thread):
-    """طابور كلام: بيستنى سكوت السماعة (NVDA) قبل ما يتكلم، وبيوقف الاستماع وهو بيتكلم."""
+    """طابور كلام: بيستنى سكوت السماعة (NVDA) قبل ما يتكلم، وبيوقف فورًا لو اتقال «اسكتي»."""
 
     def __init__(self, cfg):
         threading.Thread.__init__(self, name="speaker", daemon=True)
         self.cfg = cfg
-        self.q = queue.Queue()
         self.speaking = threading.Event()
         self._stop = threading.Event()
-        self._interrupt = threading.Event()
-        self._lock = threading.Lock()
+        self._abort = threading.Event()
+        self._cv = threading.Condition()
+        self._items = []
+        self._current = None
+        self._interrupted = None
         self.last_text = ""
-        self._np = None
         self._sd = None
 
-    # ---- queue
-    def say(self, text, clear=False):
+    # ---- الطابور
+    def say(self, text, clear=False, front=False):
         text = (text or "").strip()
         if not text:
             return
-        if clear:
-            self.clear()
-        self.last_text = text
-        self.q.put(text)
+        with self._cv:
+            if clear:
+                self._items = []
+                self._interrupted = None
+                self._abort.set()
+            if front:
+                self._items.insert(0, text)
+            else:
+                self._items.append(text)
+            self.last_text = text
+            self._cv.notify_all()
 
     def say_many(self, parts):
         for p in parts:
             self.say(p)
 
+    def _next(self):
+        with self._cv:
+            while not self._items and not self._stop.is_set():
+                self._cv.wait(0.3)
+            if self._stop.is_set():
+                return None
+            return self._items.pop(0)
+
     def clear(self):
-        try:
-            while True:
-                self.q.get_nowait()
-        except queue.Empty:
-            pass
-        self._interrupt.set()
+        """يوقف الكلام فورًا ويفضّي الطابور."""
+        with self._cv:
+            self._items = []
+            self._interrupted = None
+            self._abort.set()
+            self._cv.notify_all()
         self._stop_playback()
+
+    def interrupt_for_barge(self):
+        """حد اتكلم فوقها: نوقف حالًا ونحتفظ بالجملة عشان نكمّلها لو الأمر مش «اسكت»."""
+        with self._cv:
+            self._interrupted = self._current
+            self._items = []
+            self._abort.set()
+            self._cv.notify_all()
+        self._stop_playback()
+
+    def resume_interrupted(self):
+        with self._cv:
+            txt = self._interrupted
+            self._interrupted = None
+            if txt:
+                self._items.insert(0, txt)
+                self._cv.notify_all()
+        return bool(txt)
+
+    def busy(self):
+        with self._cv:
+            queued = bool(self._items)
+        return self.speaking.is_set() or queued
 
     def _stop_playback(self):
         try:
@@ -620,15 +818,14 @@ class Speaker(threading.Thread):
         except Exception:
             pass
 
-    def busy(self):
-        return self.speaking.is_set() or not self.q.empty()
-
-    # ---- audio out helpers
+    # ---- helpers
     def _quiet_before_speaking(self, max_wait=25.0):
         if not self.cfg.get("output_gate", True):
             return
         t0 = time.time()
         while time.time() - t0 < max_wait:
+            if self._abort.is_set():
+                return
             if output_peak() < 0.004:
                 time.sleep(0.15)
                 if output_peak() < 0.004:
@@ -664,7 +861,6 @@ class Speaker(threading.Thread):
             await comm.save(str(path))
 
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".part")
         asyncio.run(gen())
         if path.is_file() and path.stat().st_size > 500:
             return path
@@ -673,9 +869,11 @@ class Speaker(threading.Thread):
     def _speak_online(self, text):
         import miniaudio
         path = self._synthesize(text)
+        if self._abort.is_set():
+            return
         dec = miniaudio.decode_file(str(path), output_format=miniaudio.SampleFormat.SIGNED16,
                                     nchannels=1, sample_rate=24000)
-        if self._interrupt.is_set():
+        if self._abort.is_set():
             return
         self._play_pcm(dec.samples, dec.sample_rate)
 
@@ -689,7 +887,7 @@ class Speaker(threading.Thread):
                 except Exception as e:
                     log("edge-tts attempt %d failed (%s)" % (attempt, e))
                     if attempt == 1:
-                        time.sleep(2.0)   # النت بيكون لسه صاحي أول ما الجهاز يقوم
+                        time.sleep(2.0)
             log("edge-tts failed twice → SAPI fallback")
         sapi_speak(text)
 
@@ -699,30 +897,29 @@ class Speaker(threading.Thread):
             com_init()
         log("speaker started")
         while not self._stop.is_set():
-            try:
-                text = self.q.get(timeout=0.3)
-            except queue.Empty:
-                continue
-            if self._interrupt.is_set():
-                self._interrupt.clear()
-                continue
+            text = self._next()
+            if text is None:
+                break
+            self._abort.clear()
+            self._current = text
             self.speaking.set()
             try:
                 self._quiet_before_speaking()
-                if not self._interrupt.is_set():
+                if not self._abort.is_set():
                     self._speak_text(text)
-            except Exception as e:
+            except Exception:
                 log("speak error: %s" % traceback.format_exc())
             finally:
+                self._current = None
                 self.speaking.clear()
-                try:
-                    self.q.task_done()
-                except Exception:
-                    pass
 
     def shutdown(self):
         self._stop.set()
-        self.clear()
+        with self._cv:
+            self._items = []
+            self._cv.notify_all()
+        self._abort.set()
+        self._stop_playback()
 
 
 # ---------------------------------------------------------------- السماع (VAD)
@@ -759,6 +956,24 @@ class Listener(threading.Thread):
         self.threshold = max(float(self.cfg.get("vad_min_rms", 220)), self.noise * mult)
         log("mic calibration: noise=%.0f threshold=%.0f" % (self.noise, self.threshold))
 
+    def _capture_snippet(self, stream, np, max_s=5.0, silence_ms=600):
+        """بياخد اللي اتقال فوق الكلام لحد ما يسكت."""
+        buf = []
+        silent = 0
+        need = max(3, int(silence_ms / BLOCK_MS))
+        t0 = time.time()
+        while time.time() - t0 < max_s:
+            try:
+                d, _ = stream.read(BLOCK)
+            except Exception:
+                break
+            buf.append(d.copy())
+            rms = float(np.sqrt(np.mean(np.square(d.astype(np.float32)))))
+            silent = silent + 1 if rms <= self.threshold else 0
+            if silent >= need and len(buf) > 5:
+                break
+        return b"".join(b.tobytes() for b in buf) if buf else b""
+
     def run(self):
         if IS_WIN:
             com_init()
@@ -789,6 +1004,8 @@ class Listener(threading.Thread):
         quiet_since = time.time()
         last_heard = time.time()
         blocked_since = None
+        barge_hits = 0
+        self._echo_ema = None
         while not self._stop.is_set():
             try:
                 data, overflow = stream.read(BLOCK)
@@ -797,7 +1014,34 @@ class Listener(threading.Thread):
                 time.sleep(0.3)
                 continue
             now = time.time()
-            blocked = self.speaker.speaking.is_set() or (gate and output_peak() > 0.004)
+            # لو هي بتتكلم: نسمع خفيف عشان «اسكتي» توقفها فورًا
+            if self.speaker.speaking.is_set():
+                rms_now = float(np.sqrt(np.mean(np.square(data.astype(np.float32)))))
+                if self._echo_ema is None:
+                    self._echo_ema = rms_now
+                elif rms_now < self._echo_ema * 1.8:
+                    self._echo_ema = 0.9 * self._echo_ema + 0.1 * rms_now
+                if rms_now > max(self._echo_ema * 2.2, self.threshold * 1.2, 500):
+                    barge_hits += 1
+                else:
+                    barge_hits = 0
+                if barge_hits >= 5:
+                    barge_hits = 0
+                    log("barge-in detected (rms %.0f vs echo %.0f)" % (rms_now, self._echo_ema))
+                    self.speaker.interrupt_for_barge()
+                    snippet = self._capture_snippet(stream, np)
+                    if snippet:
+                        self.out.put((snippet, True))
+                    speech = False
+                    buf = []
+                    quiet_since = time.time()
+                    continue
+                continue
+            else:
+                self._echo_ema = None
+                barge_hits = 0
+
+            blocked = gate and output_peak() > 0.004
             if blocked:
                 if blocked_since is None:
                     blocked_since = now
@@ -833,7 +1077,7 @@ class Listener(threading.Thread):
                 buf = []
                 silence_run = 0
                 if len(pcm) >= min_bytes:
-                    self.out.put(pcm)
+                    self.out.put((pcm, False))
                     last_heard = time.time()
             # لو مسمعناش كلام مدة طويلة، نوطّي الحساسية شوية
             if now - last_heard > 120 and self.threshold > 90:
@@ -871,13 +1115,40 @@ class Recognizer(threading.Thread):
         return sr.AudioData(pcm, SAMPLE_RATE, 2)
 
     def recognize(self, pcm):
+        cands = self.recognize_all(pcm)
+        return cands[0] if cands else ""
+
+    def recognize_all(self, pcm):
+        """كل احتمالات التفريغ — بيساعد لما الناطق بيقرا بسرعة."""
         import speech_recognition as sr
         rec = sr.Recognizer()
         audio = self._to_audio_data(pcm)
         engine = self.cfg.get("asr_engine", "google")
         if engine == "vosk":
-            return self._recognize_vosk(pcm)
-        return rec.recognize_google(audio, language=self.cfg.get("asr_language", "ar-EG"))
+            t = (self._recognize_vosk(pcm) or "").strip()
+            return [t] if t else []
+        res = rec.recognize_google(audio, language=self.cfg.get("asr_language", "ar-EG"),
+                                   show_all=True)
+        out = []
+        if isinstance(res, dict):
+            for alt in (res.get("alternative") or [])[:4]:
+                t = (alt.get("transcript") or "").strip()
+                if t and t not in out:
+                    out.append(t)
+        elif isinstance(res, str):
+            if res.strip():
+                out.append(res.strip())
+        elif isinstance(res, list):
+            for item in res[:4]:
+                if isinstance(item, dict):
+                    t = (item.get("transcript") or "").strip()
+                    if t and t not in out:
+                        out.append(t)
+                elif isinstance(item, str) and item.strip():
+                    out.append(item.strip())
+        if not out:
+            raise sr.UnknownValueError()
+        return out
 
     def _recognize_vosk(self, pcm):
         import json as _json
@@ -896,31 +1167,46 @@ class Recognizer(threading.Thread):
         log("recognizer started")
         while not self._stop.is_set():
             try:
-                pcm = self.inq.get(timeout=0.4)
+                item = self.inq.get(timeout=0.4)
             except queue.Empty:
                 continue
+            if isinstance(item, tuple):
+                pcm, barge = item
+            else:
+                pcm, barge = item, False
             t0 = time.time()
             try:
-                text = self.recognize(pcm)
+                cands = self.recognize_all(pcm)
+                text = cands[0] if cands else ""
+                if len(cands) > 1:
+                    log("alternatives: %s" % " | ".join(cands[:4]))
                 self.fails = 0
                 self.warned = False
                 text = (text or "").strip()
                 if text:
-                    log("heard: %s (%.1fs)" % (text, time.time() - t0))
-                    self.brain.handle(text)
+                    log("heard%s: %s (%.1fs)" % (" (barge)" if barge else "", text, time.time() - t0))
+                    if barge:
+                        nt = normalize_ar(text)
+                        if any(w in nt for w in BARGE_STOP_WORDS):
+                            log("barge: stop word")
+                            self.speaker.clear()
+                            self.speaker.say("تحت أمرك")
+                            continue
+                        self.speaker.resume_interrupted()
+                    self.brain.handle(text, candidates=cands)
                 else:
                     log("heard nothing usable")
                     dur = len(pcm) / float(SAMPLE_RATE * 2)
                     if dur >= 1.0 and time.time() - self.last_complaint > 20:
                         self.last_complaint = time.time()
-                        self.speaker.say("مسمعتش كلام واضح. قرّب من الميكروفون وقول تاني.",
+                        self.speaker.say("مسمعتش كلام واضح. قرّب من الميكروفون.",
                                          clear=True)
             except sr.UnknownValueError:
                 dur = len(pcm) / float(SAMPLE_RATE * 2)
                 log("asr: unclear speech (%.1fs)" % dur)
                 if dur >= 1.0 and time.time() - self.last_complaint > 20:
                     self.last_complaint = time.time()
-                    self.speaker.say("مسمعتش كلام واضح. قرّب من الميكروفون وقول تاني.", clear=True)
+                    self.speaker.say("مسمعتش كلام واضح. قرّب من الميكروفون.", clear=True)
             except sr.RequestError as e:
                 self.fails += 1
                 log("asr request error (%d): %s" % (self.fails, e))
@@ -1066,6 +1352,40 @@ class ScreenReader(object):
             return True
         except Exception:
             return False
+
+    def focus_accepts_text(self):
+        """هل المكان اللي المؤشر فيه بياخد كتابة؟ True/False/None(مش متأكد)."""
+        try:
+            auto = self._uia()
+            f = auto.GetFocusedControl()
+            if f is None:
+                return None
+            ct = f.ControlTypeName
+            if ct in ("EditControl", "DocumentControl", "TextControl"):
+                try:
+                    if f.IsReadOnly:
+                        return False
+                except Exception:
+                    pass
+                try:
+                    if not f.IsEnabled:
+                        return False
+                except Exception:
+                    pass
+                return True
+            if ct in ("PaneControl", "GroupControl", "WindowControl", "CustomControl",
+                      "ListControl"):
+                try:
+                    vp = f.GetValuePattern()
+                    if vp is not None:
+                        return True
+                except Exception:
+                    pass
+                return None
+            return False
+        except Exception as e:
+            log("focus check failed: %s" % e)
+            return None
 
     def read(self, focus_only=False):
         auto = self._uia()
@@ -1441,6 +1761,13 @@ class AppLauncher(object):
             self.speaker.say("عيون شغالة أصلاً.")
 
     # ------------------------------------------------ الفتح
+    def exe_for(self, name):
+        """اسم الـ exe من الجدول، لو الاسم معروف."""
+        entry = self._find_entry(name)
+        if entry and entry[0] == "exe":
+            return entry[1]
+        return None
+
     def _find_entry(self, name):
         n = normalize_ar(name)
         if not n:
@@ -1590,16 +1917,408 @@ class AppLauncher(object):
         self.speaker.say("أعرف أفتح: " + "، ".join(names) + ".")
 
 
+# ---------------------------------------------------------------- تحكم في الجهاز
+
+SPECIAL_FOLDERS = {
+    "التنزيلات": "Downloads", "تحميلات": "Downloads", "downloads": "Downloads",
+    "المستندات": "Documents", "مستندات": "Documents", "documents": "Documents",
+    "سطح المكتب": "Desktop", "الديسكتوب": "Desktop", "desktop": "Desktop",
+    "الصور": "Pictures", "صور": "Pictures", "pictures": "Pictures",
+    "الفيديوهات": "Videos", "فيديوهات": "Videos", "videos": "Videos",
+    "الموسيقى": "Music", "موسيقى": "Music", "music": "Music",
+    "الهوم": "", "الرئيسي": "", "home": "",
+}
+
+SEARCH_ROOTS = ("Downloads", "Documents", "Desktop", "Pictures", "Videos", "Music")
+
+AR_NUM_WORDS = {
+    "صفر": 0, "واحد": 1, "اتنين": 2, "تلاته": 3, "اربعه": 4, "خمسه": 5, "سته": 6,
+    "سبعه": 7, "تمانيه": 8, "تسعه": 9, "عشره": 10, "عشرين": 20, "تلاتين": 30,
+    "اربعين": 40, "خمسين": 50, "ستين": 60, "سبعين": 70, "تمانين": 80, "تسعين": 90,
+    "ميه": 100, "مئه": 100,
+}
+
+
+def parse_ar_number(text):
+    t = normalize_ar(text)
+    m = re.search(r"\b(\d{1,3})\b", t)
+    if m:
+        try:
+            return max(0, min(100, int(m.group(1))))
+        except Exception:
+            pass
+    for w, n in AR_NUM_WORDS.items():
+        if w in t.split():
+            return n
+    return None
+
+
+class SystemControl(object):
+    """الصوت، الطاقة، الشاشة، النوافذ، الملفات، البحث."""
+
+    def __init__(self, cfg, speaker):
+        self.cfg = cfg
+        self.speaker = speaker
+        self._vol = None
+        self.last_search = []
+
+    # ---------- الصوت
+    def _volume(self):
+        if self._vol is not None:
+            return self._vol
+        try:
+            if IS_WIN:
+                com_init()
+            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+            from comtypes import CLSCTX_ALL
+            from ctypes import cast, POINTER
+            dev = AudioUtilities.GetSpeakers()
+            iface = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+            self._vol = cast(iface, POINTER(IAudioEndpointVolume))
+        except Exception as e:
+            log("volume interface unavailable: %s" % e)
+            self._vol = None
+        return self._vol
+
+    def volume_up(self, step=0.10):
+        v = self._volume()
+        if v is None:
+            self.speaker.say("معرفتش أوصل للصوت.")
+            return
+        try:
+            cur = float(v.GetMasterVolumeLevelScalar())
+            new = min(1.0, cur + step)
+            v.SetMasterVolumeLevelScalar(new, None)
+            try:
+                v.SetMute(0, None)
+            except Exception:
+                pass
+            self.speaker.say("الصوت %d" % int(round(new * 100)))
+        except Exception as e:
+            log("volume up failed: %s" % e)
+            self.speaker.say("معرفتش أعلي الصوت.")
+
+    def volume_down(self, step=0.10):
+        v = self._volume()
+        if v is None:
+            self.speaker.say("معرفتش أوصل للصوت.")
+            return
+        try:
+            cur = float(v.GetMasterVolumeLevelScalar())
+            new = max(0.0, cur - step)
+            v.SetMasterVolumeLevelScalar(new, None)
+            self.speaker.say("الصوت %d" % int(round(new * 100)))
+        except Exception as e:
+            log("volume down failed: %s" % e)
+            self.speaker.say("معرفتش أوطي الصوت.")
+
+    def volume_set(self, percent):
+        v = self._volume()
+        if v is None:
+            self.speaker.say("معرفتش أوصل للصوت.")
+            return
+        try:
+            v.SetMasterVolumeLevelScalar(max(0, min(100, int(percent))) / 100.0, None)
+            try:
+                v.SetMute(0, None)
+            except Exception:
+                pass
+            self.speaker.say("الصوت %d" % int(percent))
+        except Exception as e:
+            log("volume set failed: %s" % e)
+            self.speaker.say("معرفتش أظبط الصوت.")
+
+    def mute(self, on=True):
+        v = self._volume()
+        if v is None:
+            self.speaker.say("معرفتش أوصل للصوت.")
+            return
+        try:
+            v.SetMute(1 if on else 0, None)
+            self.speaker.say("كتمت الصوت" if on else "شغلت الصوت")
+        except Exception as e:
+            log("mute failed: %s" % e)
+            self.speaker.say("معرفتش أظبط الصوت.")
+
+    def volume_report(self):
+        v = self._volume()
+        if v is None:
+            self.speaker.say("معرفتش أقرا الصوت.")
+            return
+        try:
+            cur = int(round(float(v.GetMasterVolumeLevelScalar()) * 100))
+            muted = bool(v.GetMute())
+            if muted:
+                self.speaker.say("الصوت مكتوم، وكان %d" % cur)
+            else:
+                self.speaker.say("الصوت %d" % cur)
+        except Exception as e:
+            log("volume report failed: %s" % e)
+            self.speaker.say("معرفتش أقرا الصوت.")
+
+    # ---------- الشاشة والطاقة
+    def monitor_off(self):
+        if not IS_WIN:
+            self.speaker.say("مش متاح هنا.")
+            return
+        try:
+            import ctypes
+            HWND_BROADCAST = 0xFFFF
+            WM_SYSCOMMAND = 0x0112
+            SC_MONITORPOWER = 0xF170
+            ctypes.windll.user32.SendMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2)
+            log("monitor off")
+        except Exception as e:
+            log("monitor off failed: %s" % e)
+            self.speaker.say("معرفتش أقفل الشاشة.")
+
+    def sleep(self):
+        try:
+            subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
+                             close_fds=True)
+            log("sleep requested")
+        except Exception as e:
+            log("sleep failed: %s" % e)
+            self.speaker.say("معرفتش أدخل الجهاز في السكون.")
+
+    def logoff(self):
+        try:
+            subprocess.Popen(["shutdown", "/l"], close_fds=True)
+            log("logoff requested")
+        except Exception as e:
+            log("logoff failed: %s" % e)
+            self.speaker.say("معرفتش أعمل تسجيل خروج.")
+
+    # ---------- النوافذ
+    def show_desktop(self):
+        try:
+            send_combo([VK_LWIN], 0x44)   # Win+D
+        except Exception as e:
+            log("show desktop failed: %s" % e)
+
+    def close_program(self, exe_or_name):
+        exe = exe_or_name
+        if not exe.lower().endswith(".exe"):
+            exe = exe + ".exe"
+        try:
+            out = subprocess.run(["taskkill", "/IM", exe, "/F"], capture_output=True, timeout=10)
+            text = (out.stdout or b"").decode("mbcs", "ignore")
+            ok = out.returncode == 0
+            log("taskkill %s rc=%s %s" % (exe, out.returncode, text.strip()[:120]))
+            if ok:
+                self.speaker.say("قفلت %s" % exe_or_name)
+            else:
+                self.speaker.say("مش لاقية برنامج شغال اسمه %s" % exe_or_name)
+        except Exception as e:
+            log("taskkill failed: %s" % e)
+            self.speaker.say("معرفتش أقفل %s" % exe_or_name)
+
+    # ---------- الملفات
+    def open_folder(self, which):
+        key = normalize_ar(which)
+        sub = None
+        for name, folder in SPECIAL_FOLDERS.items():
+            if normalize_ar(name) in key:
+                sub = folder
+                break
+        if sub is None:
+            self.speaker.say("مش عارفة المجلد ده. عندي: التنزيلات، المستندات، سطح المكتب، الصور، الفيديوهات، الموسيقى.")
+            return
+        path = Path.home() / sub if sub else Path.home()
+        try:
+            os.startfile(str(path))
+            self.speaker.say("فتحت %s" % (which if sub else "مجلدك الرئيسي"))
+        except Exception as e:
+            log("open folder failed: %s" % e)
+            self.speaker.say("معرفتش أفتح المجلد.")
+
+    def find_file(self, query, limit=3):
+        q = normalize_ar(query)
+        if not q:
+            self.speaker.say("أدور على إيه؟")
+            return
+        roots = [Path.home() / r for r in SEARCH_ROOTS]
+        found = []
+        scanned = 0
+        t0 = time.time()
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for p in root.rglob("*"):
+                scanned += 1
+                if scanned > 40000 or time.time() - t0 > 8:
+                    break
+                try:
+                    if p.is_file() and q in normalize_ar(p.name):
+                        found.append(p)
+                        if len(found) >= limit:
+                            break
+                except Exception:
+                    continue
+            if len(found) >= limit or time.time() - t0 > 8:
+                break
+        self.last_search = [str(p) for p in found]
+        log("file search %r → %s" % (query, self.last_search))
+        if not found:
+            self.speaker.say("مش لاقية ملف اسمه %s" % query)
+            return
+        self.speaker.say("لقيت %d ملف:" % len(found))
+        for i, p in enumerate(found, 1):
+            self.speaker.say("%d. %s، في %s" % (i, p.name, p.parent.name))
+
+    def open_last_result(self, index=1):
+        if not self.last_search:
+            self.speaker.say("مفيش نتايج بحث قبل كده.")
+            return
+        if index > len(self.last_search):
+            self.speaker.say("مفيش نتيجة رقم %d." % index)
+            return
+        path = self.last_search[index - 1]
+        try:
+            os.startfile(path)
+            self.speaker.say("فتحت %s" % Path(path).name)
+        except Exception as e:
+            log("open result failed: %s" % e)
+            self.speaker.say("معرفتش أفتح الملف.")
+
+    # ---------- مواصفات الجهاز
+    def specs(self):
+        """مواصفات الجهاز اللي عيون شغالة عليه."""
+        info = {}
+        if IS_WIN:
+            try:
+                APP_DIR.mkdir(parents=True, exist_ok=True)
+                out = APP_DIR / "specs.json"
+                if out.is_file():
+                    out.unlink()
+                script = (
+                    "$ErrorActionPreference='SilentlyContinue';"
+                    "$os=Get-CimInstance Win32_OperatingSystem;"
+                    "$cs=Get-CimInstance Win32_ComputerSystem;"
+                    "$cpu=Get-CimInstance Win32_Processor | Select-Object -First 1;"
+                    "$gpu=Get-CimInstance Win32_VideoController | Select-Object -First 1;"
+                    "$d=Get-PSDrive C;"
+                    "$o=[ordered]@{build=$os.BuildNumber;caption=$os.Caption;"
+                    "ram=[math]::Round($cs.TotalPhysicalMemory/1GB,1);"
+                    "cpu=$cpu.Name;cores=$cpu.NumberOfCores;"
+                    "gpu=$gpu.Name;vram=[math]::Round($gpu.AdapterRAM/1GB,1);"
+                    "free=[math]::Round($d.Free/1GB,1)};"
+                    "$o|ConvertTo-Json -Compress|Set-Content -Encoding UTF8 '%s'" % str(out)
+                )
+                _ps_run(script)
+                if out.is_file():
+                    with open(out, "r", encoding="utf-8-sig") as f:
+                        info = json.load(f) or {}
+            except Exception as e:
+                log("specs via powershell failed: %s" % e)
+        # بدائل لو PowerShell مش متاح
+        try:
+            import platform
+            if not info.get("cpu"):
+                info["cpu"] = platform.processor() or "غير معروف"
+            if not info.get("build"):
+                info["build"] = platform.version()
+        except Exception:
+            pass
+        try:
+            import ctypes
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            if not info.get("ram"):
+                m = MEMORYSTATUSEX()
+                m.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                    info["ram"] = round(m.ullTotalPhys / (1024.0 ** 3), 1)
+        except Exception:
+            pass
+        try:
+            import shutil as _sh
+            if not info.get("free"):
+                info["free"] = round(_sh.disk_usage("C:\\").free / (1024.0 ** 3), 1)
+        except Exception:
+            pass
+        log("specs: %s" % info)
+        return info
+
+    def speak_specs(self):
+        info = self.specs()
+        if not info:
+            self.speaker.say("معرفتش أقرا مواصفات الجهاز.")
+            return
+        parts = []
+        try:
+            build = int(str(info.get("build") or "0").split(".")[0])
+        except Exception:
+            build = 0
+        if build:
+            parts.append("ويندوز %s" % ("١١" if build >= 22000 else "١٠"))
+        if info.get("ram"):
+            parts.append("الرامات %s جيجا" % str(info.get("ram")).replace(".0", ""))
+        if info.get("cpu"):
+            parts.append("المعالج %s" % str(info.get("cpu")).strip())
+        if info.get("gpu"):
+            g = str(info.get("gpu")).strip()
+            vram = info.get("vram")
+            if vram:
+                parts.append("كارت الشاشة %s، بـ %s جيجا" % (g, str(vram).replace(".0", "")))
+            else:
+                parts.append("كارت الشاشة %s" % g)
+        else:
+            parts.append("مفيش كارت شاشة متعرّف عليه")
+        if info.get("free"):
+            parts.append("الفاضي على C %s جيجا" % str(info.get("free")).replace(".0", ""))
+        self.speaker.say("، ".join(parts) + ".")
+
+    # ---------- البحث
+    def web_search(self, query, engine="google"):
+        q = (query or "").strip()
+        if not q:
+            self.speaker.say("أبحث عن إيه؟")
+            return
+        try:
+            from urllib.parse import quote_plus
+            if engine == "youtube":
+                url = "https://www.youtube.com/results?search_query=" + quote_plus(q)
+            else:
+                url = "https://www.google.com/search?q=" + quote_plus(q)
+            os.startfile(url)
+            self.speaker.say("ببحث في %s عن %s" % ("يوتيوب" if engine == "youtube" else "جوجل", q))
+            log("search %s: %s" % (engine, url))
+        except Exception as e:
+            log("search failed: %s" % e)
+            self.speaker.say("معرفتش أفتح البحث.")
+
+
 # ---------------------------------------------------------------- العقل: فهم الأوامر
 
 PUNCT = {
-    "نقطه": ".", "نقطه جديده": ".", "فاصله": "،", "علامه استفهام": "؟",
+    "نقطه": ".", "نقطه جديده": ".", "فاصله": "،", "علامه استفهام": "؟", "علامه سؤال": "؟", "استفهام": "؟",
     "علامه تعجب": "!", "نقطتين": ":", "شرطه": "-", "قوس": "(", "قوسين": ")",
     "سطر جديد": "\n", "سطرين": "\n\n", "مسافه": " ", "سطر": "\n",
 }
 
 DICTATION_END = ("خلص", "خلصت", "قف الكتابه", "وقف الكتابه", "بس كده", "انتهيت",
+                 "خلصت الكلام", "وقف الاملاء", "اقفل الاملاء", "قف الاملاء",
                  "ستوب", "خلاص كده", "تمام كده", "كفايه", "كفايه كده", "وقفي الكتابه")
+
+
+def canon_set(items):
+    """مجموعة نصوص مطبّعة بنفس طبقة التطبيع، عشان المقارنة تبقى عادلة."""
+    out = set()
+    for x in items:
+        out.add(fem_normalize(normalize_ar(x)))
+    return tuple(sorted(out))
+
+
+DICTATION_END_C = canon_set(DICTATION_END)
+UNDO_WORDS_C = canon_set(("الغاء", "تراجع", "تراجعي", "الغي", "الغاء الامر", "رجوع"))
 
 EXIT_RE = re.compile(r"^(?:اقفل|اغلق|قفل|اقفلي|اغلقي)\s+(?:عيون|البرنامج|عين)$|^(?:اخرج|خروج|اقفل خالص)$")
 OPEN_RE = re.compile(r"^(?:افتح|افتحلي|افتح لي|شغل|شغلي|شغليلي|نادي|ناديللي|هات)\s+(.+)$")
@@ -1651,9 +2370,345 @@ SHUTDOWN_WORDS = ("اطفي الجهاز", "اطفي الكمبيوتر", "اق�
 
 OPEN_VERBS = ("افتح", "شغل", "نادي", "هات", "open")
 
+BARGE_STOP_WORDS = ("اسكت", "اسكتي", "بس", "قف", "قفي", "وقف", "هدوء", "ستوب", "ششش",
+                    "كفايه", "بلاش", "خلص", "ساكت")
+
+STOP_FIRST = ("اسكت", "سكت", "هدوء", "ششش", "ستوب", "كفايه", "بس", "قف", "وقف", "اقطع",
+              "اصمت", "اسمعني", "اسمعيني", "بلاش", "كفى")
+
+STOP_PHRASES = ("بلاش كلام", "سيب الكلام", "خليك ساكت", "اقطع الكلام", "بس كده", "كفايه كلام")
+
 READ_SCREEN_WORDS = ("اقرا الشاشه", "اقرا لي الشاشه", "اقرالي الشاشه", "ايه علي الشاشه",
                      "ايه اللي علي الشاشه", "الشاشه", "النافذه", "اقرا الصفحه", "اقرا",
                      "وين انا", "شوف الشاشه", "اقرا التركيز", "اقرا السطر")
+
+
+# ---------------------------------------------------------------- الحوار
+
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-flash-lite-latest",
+                 "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen",
+                 "gemini-3.6-flash", "gemini-2.5-flash")
+
+CHAT_SYSTEM = (
+    "انت «عيون»، مساعدة صوتية مصرية على ويندوز لراجل اسمه عم وفيق، كفيف ومبتور الذراعين، "
+    "كل تعامله بالصوت. ردودك: عربي مصري بسيط ودافي، سطر أو سطرين بالكتير، من غير إيموجي "
+    "ومن غير رموز ولا قوائم ولا تنسيق، ومن غير ما تقولي إنك موديل أو نظام. "
+    "لو سأل عن حاجة على جهازه، قوليله الأمر اللي يقوله."
+)
+
+CHAT_WORDS = ("ليه", "ازاي", "إزاي", "ايه", "إيه", "مين", "امتي", "إمتى", "فين", "كام",
+              "هل", "ممكن", "قوليلي", "رأيك", "رايك",
+              "اشرحي", "فهميني", "معنى", "معني", "احكي", "حكاية", "قصة", "قصه",
+              "نصيحة", "نصيحه", "ادعي", "دعاء", "بتفكري", "تحبي", "تحب",
+              "ازيك", "إزيك", "اخبارك", "أخبارك", "عاملة", "بتعرفي", "تقدر",
+              "شكرا", "شكراً", "بحبك", "وحشتيني", "يا عيون")
+
+SMALL_TALK = (
+    (("ازيك", "إزيك", "عاملة ايه", "عامله ايه", "اخبارك", "أخبارك", "ايه الاخبار",
+      "كيف الحال", "ازاي حالك"),
+     ("الحمد لله أنا تمام. إنت إزيك يا عم وفيق؟",
+      "أنا بخير ما دام إنت بخير. إنت عامل إيه النهاردة؟")),
+    (("شكرا", "شكراً", "متشكر", "ربنا يخليك", "جزاك الله", "تسلم", "الله يخليك"),
+     ("العفو يا عم وفيق، ده واجبي.",
+      "مفيش شكر على واجب يا غالي.")),
+    (("مين عملك", "مين اللي عملك", "مين صنعك", "مين برمجك", "مين عاملك"),
+     ("فريق Instinct عملوني مخصوص عشانك يا عم وفيق.",)),
+    (("اسمك ايه", "انتي مين", "إنتي مين", "مين انتي"),
+     ("أنا عيون، مساعدتك الصوتية. موجودة أسمعك وأنفذ.",)),
+    (("بتعرفي تعملي ايه", "بتعرفي تعمل ايه", "تقدر تعملي ايه", "تعملي ايه",
+      "بتعرفي ايه", "امكانياتك", "إمكانياتك"),
+     ("أكتبلك بالإملاء، وأقرا الشاشة والحافظة، وأفتح البرامج، وأشغل يوتيوب، "
+      "وأتحكم في الصوت والنوافذ والجهاز، وأقولك الوقت والتاريخ ومواصفات جهازك.",)),
+    (("بحبك", "وحشتيني", "شاطرة", "انت شاطرة", "برافو", "الله ينور", "تسلم ايدك"),
+     ("ده من ذوقك يا غالي.", "ربنا يخليك يا عم وفيق.")),
+    (("تعبان", "زعلان", "مضايق", "مخنوق", "حزين", "مش كويس", "مش طايق"),
+     ("ربنا يخفف عنك يا عم وفيق. أنا معاك، قول اللي في نفسك.",)),
+    (("مبسوط", "فرحان", "الحمد لله", "كويس", "تمام"),
+     ("الحمد لله، ربنا يديمها عليك يا غالي.",)),
+    (("صباح الخير", "صباح النور"),
+     ("صباح النور يا عم وفيق، يومك سعيد إن شاء الله.",)),
+    (("مساء الخير", "مساء النور"),
+     ("مساء النور يا غالي، أنا معاك.",)),
+    (("تصبح علي خير", "تصبح على خير", "باي", "مع السلامة"),
+     ("تصبح على خير يا عم وفيق. أنا هنا لو احتجتني.",)),
+    (("عندي سؤال", "عايز اقولك", "عاوز اقولك", "عندي حاجه", "عندي حاجة"),
+     ("اتفضل يا عم وفيق، أنا سامعاك.",)),
+    (("مش مهم", "خلاص", "مفيش حاجة", "مفيش حاجه"),
+     ("تمام يا غالي. أنا موجودة لو احتجت حاجة.",)),
+)
+
+
+def looks_like_chat(text):
+    """كلام مفتوح أو سؤال — مش أمر."""
+    if not text:
+        return False
+    if text.rstrip().endswith("؟") or text.rstrip().endswith("?"):
+        return True
+    for w in CHAT_WORDS:
+        if fem_normalize(normalize_ar(w)) in text:
+            return True
+    return False
+
+
+def local_reply(text):
+    """رد من القواعد، من غير نت."""
+    for phrases, replies in SMALL_TALK:
+        for ph in phrases:
+            cph = fem_normalize(normalize_ar(ph))
+            if cph and cph in text:
+                return random.choice(replies)
+    return None
+
+
+def http_json(url, body=None, timeout=25):
+    hdrs = {"Content-Type": "application/json"}
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=hdrs,
+                                 method="POST" if body is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+    return json.loads(raw)
+
+
+def clean_answer(text):
+    """ينضف رد جيميني عشان يتقال بالصوت."""
+    if not text:
+        return ""
+    t = re.sub(r"[*_#`>]+", " ", text)
+    t = re.sub(r"\[[^\]]*\]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if len(t) > 320:
+        cut = t[:320]
+        for sep in (". ", "؟ ", "! "):
+            i = cut.rfind(sep)
+            if i > 120:
+                return cut[:i + 1]
+        return cut + "…"
+    return t
+
+
+class ChatBrain(object):
+    """طبقة الحوار: قواعد محلية الأول، وجيميني لما الكلام محتاج عقل."""
+
+    def __init__(self, cfg, speaker):
+        self.cfg = cfg
+        self._speaker = speaker
+        self.history = []
+        self.model = ""
+        self._models_cache = None
+        self._last_call = 0.0
+
+    @property
+    def speaker(self):
+        if callable(self._speaker) and not hasattr(self._speaker, "say"):
+            try:
+                return self._speaker()
+            except Exception:
+                return None
+        return self._speaker
+
+    @speaker.setter
+    def speaker(self, value):
+        self._speaker = value
+
+    # ---------- المفتاح
+    def key(self):
+        k = (self.cfg.get("gemini_key") or "").strip()
+        if not k:
+            k = (os.environ.get("EYOUN_GEMINI_KEY") or "").strip()
+        return k
+
+    def set_key(self, raw):
+        text = (raw or "").strip().strip('"\'')
+        m = KEY_SCRUB_RE.search(text)
+        if not m:
+            return False
+        self.cfg["gemini_key"] = m.group(0).strip()
+        self.cfg["gemini_model"] = ""
+        save_config(self.cfg)
+        return True
+
+    # ---------- الحالة
+    def status(self):
+        if self.cfg.get("privacy_mode"):
+            return "وضع الخصوصية شغال. القواعد بس، ومش ببعت حاجة لجوجل."
+        if not self.key():
+            return "مفيش مفتاح جيميني. الحوار بالقواعد بس."
+        return "جيميني شغال%s." % ((" بموديل %s" % self.model) if self.model else "")
+
+    # ---------- الموديلات
+    def _models(self, key):
+        if self._models_cache is not None:
+            return self._models_cache
+        names = []
+        try:
+            data = http_json("%s/models?key=%s" % (GEMINI_BASE, key), timeout=20)
+            for m in (data.get("models") or []):
+                nm = (m.get("name") or "").replace("models/", "")
+                methods = m.get("supportedGenerationMethods") or []
+                if nm and "generateContent" in methods and "flash" in nm:
+                    names.append(nm)
+        except Exception as e:
+            log("gemini model list failed: %s" % e)
+
+        def score(n):
+            m = re.search(r"(\d+)(?:\.(\d+))?", n)
+            ver = (int(m.group(1)), int(m.group(2) or 0)) if m else (0, 0)
+            return (ver, 0 if "lite" in n else 1)
+
+        names.sort(key=score, reverse=True)
+        self._models_cache = names
+        return names
+
+    def _order(self, key):
+        out = []
+        saved = (self.cfg.get("gemini_model") or "").strip()
+        for n in ([saved] if saved else []) + self._models(key) + list(GEMINI_MODELS):
+            if n and n not in out:
+                out.append(n)
+        return out
+
+    # ---------- السؤال
+    def ask(self, key, text):
+        contents = [{"role": r, "parts": [{"text": t}]} for r, t in self.history[-6:]]
+        contents.append({"role": "user", "parts": [{"text": text}]})
+        body = {"systemInstruction": {"parts": [{"text": CHAT_SYSTEM}]},
+                "contents": contents,
+                "generationConfig": {"temperature": 0.7, "maxOutputTokens": 256}}
+        for model in self._order(key):
+            url = "%s/models/%s:generateContent?key=%s" % (GEMINI_BASE, model, key)
+            try:
+                data = http_json(url, body, timeout=25)
+            except Exception as e:
+                log("gemini call failed (%s): %s" % (model, e))
+                continue
+            try:
+                parts = data["candidates"][0]["content"]["parts"]
+                answer = clean_answer(" ".join(p.get("text", "") for p in parts))
+            except Exception:
+                answer = ""
+            if answer:
+                self.model = model
+                if self.cfg.get("gemini_model") != model:
+                    self.cfg["gemini_model"] = model
+                    save_config(self.cfg)
+                return answer
+        return ""
+
+    # ---------- المدخل
+    def remember(self, role, text):
+        self.history.append((role, text))
+        self.history = self.history[-6:]
+
+    def handle(self, text, raw):
+        if not self.cfg.get("chat_enabled", True):
+            return False
+        local = local_reply(text)
+        if local:
+            self.speaker.say(local)
+            self.remember("user", raw)
+            self.remember("model", local)
+            return True
+        if not looks_like_chat(text):
+            return False
+        now = time.time()
+        if now - self._last_call < 4:
+            return False
+        if self.cfg.get("privacy_mode"):
+            self.speaker.say("وضع الخصوصية شغال، فمش ببعت حاجة لجوجل. "
+                             "قول: شغلي جيميني، لو عايز ترجع.")
+            return True
+        key = self.key()
+        if not key:
+            self.speaker.say("مفيش مفتاح جيميني. مش متصلة، هرد عليك على قد ما أعرف.")
+            return True
+        self._last_call = now
+        answer = self.ask(key, raw)
+        if not answer:
+            self.speaker.say("مش متصلة بجوجل دلوقتي. هرد عليك على قد ما أعرف.")
+            return True
+        if not self.cfg.get("gemini_notice_done"):
+            self.speaker.say("خد بالك: كلامك بيتبعت لجوجل.")
+            self.cfg["gemini_notice_done"] = True
+            save_config(self.cfg)
+        self.speaker.say(answer)
+        self.remember("user", raw)
+        self.remember("model", answer)
+        return True
+
+
+class NotesWindow(object):
+    """نافذة بسيطة فيها مربع نص — حد يكتب أو يلزق، وعيون تقراها بالصوت."""
+
+    def __init__(self):
+        self._root = None
+        self._text = None
+        self._thread = None
+        self._ready = threading.Event()
+
+    def _run(self):
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+            root.title("نافذة عيون")
+            root.geometry("780x440")
+            root.configure(bg="#101820")
+            frame = tk.Frame(root, bg="#101820")
+            frame.pack(fill="both", expand=True, padx=10, pady=10)
+            txt = tk.Text(frame, wrap="word", undo=True, font=("Segoe UI", 18),
+                          bg="#ffffff", fg="#000000", insertbackground="#000000")
+            txt.pack(fill="both", expand=True)
+            txt.focus_set()
+            self._root = root
+            self._text = txt
+            self._ready.set()
+            root.protocol("WM_DELETE_WINDOW", self._hide)
+            root.mainloop()
+        except Exception:
+            log("notes window error: %s" % traceback.format_exc())
+            self._ready.set()
+
+    def _hide(self):
+        try:
+            self._root.withdraw()
+        except Exception:
+            pass
+
+    def show(self):
+        if self._root is None:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name="notes-window", daemon=True)
+                self._thread.start()
+            self._ready.wait(8.0)
+            return self._root is not None
+        try:
+            self._root.deiconify()
+            self._root.lift()
+            self._root.focus_force()
+            self._text.focus_set()
+            return True
+        except Exception:
+            log("notes window show failed: %s" % traceback.format_exc())
+            return False
+
+    def get_text(self):
+        try:
+            if self._text is None:
+                return ""
+            return self._text.get("1.0", "end-1c") or ""
+        except Exception:
+            return ""
+
+    def clear(self):
+        try:
+            if self._text is not None:
+                self._text.delete("1.0", "end")
+                return True
+        except Exception:
+            pass
+        return False
 
 
 class Brain(object):
@@ -1665,10 +2720,19 @@ class Brain(object):
         self.launcher = launcher
         self.dictating = False
         self.last_typed = ""
+        self.last_chunk = ""
         self.last_spoken = ""
         self.pending = {}
         self._last_echo = 0.0
         self.listener_ref = None
+        self.sys = SystemControl(cfg, speaker)
+        self.chat = ChatBrain(cfg, lambda: self.speaker)
+        self.notes = None
+        self.last_heard = ""
+        self._prev_heard = ""
+        self._candidates = []
+        self._last_long_hint = 0.0
+        self._last_warn_write = 0.0
         self.quit = threading.Event()
 
     # ---------- helpers
@@ -1682,13 +2746,29 @@ class Brain(object):
             self.speaker.say(chunk)
 
     # ---------- entry
-    def handle(self, raw):
+    def handle(self, raw, candidates=None):
         raw = (raw or "").strip()
+        self._prev_heard = getattr(self, "last_heard", "")
+        self.last_heard = raw
+        self._candidates = [c for c in (candidates or []) if c and c.strip()]
         if not raw:
             return
-        text = normalize_ar(raw)
+        text = fem_normalize(normalize_ar(raw))
         if not text:
             return
+        if not self.dictating:
+            limit = int(self.cfg.get("max_command_words", 8) or 8)
+            if len(text.split()) > limit:
+                nwords = len(text.split())
+                if nwords <= 30 and self.chat and looks_like_chat(text):
+                    if self.chat.handle(text, raw):
+                        return
+                log("ignored long utterance (%d words): %s" % (nwords, text[:90]))
+                now = time.time()
+                if now - self._last_long_hint > 25:
+                    self._last_long_hint = now
+                    self.say("سمعت كلام طويل، مش أمر. قول الأمر لوحده.", clear=True)
+                return
         forced = False
         wake = normalize_ar(self.cfg.get("wake_word", ""))
         if wake and wake in text:
@@ -1731,8 +2811,24 @@ class Brain(object):
             i += 1
         return out.strip(" ")
 
+    def _check_writable(self):
+        """بيتحقق إن المؤشر في مكان بياخد كتابة، ويحذّر لو مش كده."""
+        ok = None
+        try:
+            ok = self.screen.focus_accepts_text()
+        except Exception:
+            ok = None
+        if ok is False:
+            now = time.time()
+            if now - getattr(self, "_last_warn_write", 0) > 15:
+                self._last_warn_write = now
+                self.say("المكان اللي فيه المؤشر مش بياخد كتابة. افتح حقل نص الأول.", clear=True)
+            return False
+        return True
+
     def _handle_dictation(self, text, raw):
-        if text in DICTATION_END or text.startswith("خلص"):
+        if text in DICTATION_END_C or text.startswith("خلص") or text.startswith("وقف الاملا") \
+                or text.startswith("اقفل الاملا"):
             self.dictating = False
             self.say("تمام، قفلت الكتابة.")
             return
@@ -1745,11 +2841,19 @@ class Brain(object):
             else:
                 self.say("لسه مكتبتش حاجة.")
             return
-        if text in ("الغاء", "تراجع", "الغي"):
+        if text in UNDO_WORDS_C:
             self.typer.undo()
             self.say("مسحت آخر حاجة.", clear=True)
             return
-        if text in ("امسح", "امسح حرف"):
+        if text in ("امسح", "امسحي", "امسح اللي كتبت", "امسح اللي كتبته"):
+            n = len(self.last_chunk or "") + 1
+            if n <= 1:
+                self.typer.backspace(1)
+            else:
+                self.typer.backspace(min(n, 400))
+                self.last_chunk = ""
+            return
+        if text in ("امسح حرف", "امسح حرف واحد"):
             self.typer.backspace(1)
             return
         if text in ("امسح كلمه", "امسح كلمة"):
@@ -1758,8 +2862,11 @@ class Brain(object):
         body = self._dictation_text(raw)
         if not body:
             return
+        if not self._check_writable():
+            return
         tail = "" if body.endswith("\n") else " "
         self.typer.type_text(body + tail)
+        self.last_chunk = body
         self.last_typed = (self.last_typed + " " + body).strip() if self.last_typed else body
 
     # ---------- commands
@@ -1774,9 +2881,55 @@ class Brain(object):
     def _clear_pending(self):
         self.pending = {}
 
-    def _handle_command(self, text, raw, forced):
+    def _handle_command(self, text, raw, forced, fuzzy_ok=True):
         text = clean_fillers(text)
         if not text:
+            return
+
+        # --- جيميني: المفتاح والخصوصية
+        if contains_any(text, ("حط مفتاح جيميني", "حطي مفتاح جيميني", "اعداد مفتاح",
+                               "إعداد مفتاح", "عايز احط مفتاح", "مفتاح جيميني",
+                               "اقرا المفتاح من الحافظه", "اقري المفتاح من الحافظه",
+                               "خد المفتاح من الحافظه", "خدي المفتاح من الحافظه",
+                               "المفتاح في الحافظه", "مفتاح في الحافظه")):
+            if contains_any(text, ("امسح", "امسحي", "شيل", "شيلي", "الغي", "الغاء")):
+                self.cfg["gemini_key"] = ""
+                self.cfg["gemini_model"] = ""
+                save_config(self.cfg)
+                self.say("مسحت المفتاح. الحوار هيبقى بالقواعد بس.")
+                return
+            if contains_any(text, ("من الحافظه", "من الحافظة", "في الحافظه", "في الحافظة",
+                                   "من الكليب", "نسخت", "خد", "خدي",
+                                   "اقرا المفتاح", "اقري المفتاح")):
+                if self.chat.set_key(clip_get()):
+                    ok = False
+                    try:
+                        ok = bool(self.chat._models(self.chat.key()))
+                    except Exception:
+                        ok = False
+                    if ok:
+                        self.say("حفظت المفتاح، وهو شغال. اسألني أي حاجة.")
+                    else:
+                        self.say("حفظت المفتاح، بس معرفتش أتأكد منه دلوقتي.")
+                else:
+                    self.say("ملقتش مفتاح في الحافظة. انسخه الأول وبعدين قول: اقرا المفتاح من الحافظة.")
+                return
+            self.say("انسخ المفتاح على الجهاز، وبعدين قول: اقرا المفتاح من الحافظة. "
+                     "وهو مش هيتقال بصوت ولا هيتكتب في اللوج.")
+            return
+        if contains_any(text, ("وضع الخصوصيه", "وضع الخصوصية", "خصوصيه", "خصوصية")):
+            if contains_any(text, ("اقفل", "اقفلي", "الغي", "شغل", "شغلي", "اطفي", "ارجع", "بطل")):
+                self.cfg["privacy_mode"] = False
+                save_config(self.cfg)
+                self.say("قفلت وضع الخصوصية. جيميني رجع شغال.")
+                return
+            self.cfg["privacy_mode"] = True
+            save_config(self.cfg)
+            self.say("وضع الخصوصية شغال. القواعد بس، ومش هبعت حاجة لجوجل.")
+            return
+        if contains_any(text, ("شغل جيميني", "شغلي جيميني", "جيميني شغال", "انتي متصله",
+                               "إنتي متصلة", "حالة جيميني", "اخبار جيميني")):
+            self.say(self.chat.status())
             return
 
         # --- تأكيد أو إلغاء أمر معلّق (ريستارت / إطفاء)
@@ -1794,7 +2947,8 @@ class Brain(object):
                     except Exception:
                         pass
                     self.say("تمام، لغيت الإطفاء. الجهاز مش هيقفل.")
-                return
+                    return
+                # غير «بلاش»: الأوامر التانية تكمل عادي
             if yes:
                 self._clear_pending()
                 self._do_power(action)
@@ -1806,20 +2960,30 @@ class Brain(object):
 
         # --- قفل عيون
         if contains_any(text, ("اقفل عيون", "اقفلي عيون", "اقفلي البرنامج", "اغلقي عيون",
-                                   "اقفل البرنامج", "اغلق عيون")) or text in ("خروج", "اخرجي"):
+                                   "اقفل البرنامج", "اغلق عيون")) or text in ("خروج", "اخرج", "اخرجي"):
             self.say("تمام، هقفل عيون. تصبح على خير يا عم وفيق.")
             time.sleep(0.2)
             self.quit.set()
             return
 
+        # --- سكون وتسجيل خروج
+        if contains_any(text, ("سكون", "الجهاز ينام", "خليه ينام", "sleep")):
+            self._set_pending("sleep")
+            self.say("متأكد؟ هدخل الجهاز في السكون. قول أيوه أو لأ.")
+            return
+        if contains_any(text, ("تسجيل خروج", "اخرج من الحساب", "logoff", "sign out")):
+            self._set_pending("logoff")
+            self.say("متأكد إنك عايز تسجل خروج؟ قول أيوه أو لأ.")
+            return
+
         # --- إعادة تشغيل / إطفاء الجهاز (بتأكيد)
         if contains_any(text, REBOOT_WORDS) and "شاشه" not in text:
             self._set_pending("restart")
-            self.say("متأكد إنك عايز أعمل إعادة تشغيل للكمبيوتر؟ قول «أيوه» أو «لأ».")
+            self.say("متأكد من إعادة التشغيل؟ قول أيوه أو لأ.")
             return
         if contains_any(text, SHUTDOWN_WORDS) and "عيون" not in text:
             self._set_pending("shutdown")
-            self.say("متأكد إنك عايز أقفل الكمبيوتر؟ قول «أيوه» أو «لأ».")
+            self.say("متأكد إنك عايز تقفل الكمبيوتر؟ قول أيوه أو لأ.")
             return
 
         # --- تحية وشكر
@@ -1841,13 +3005,17 @@ class Brain(object):
         if text in ("بلاش", "لا", "لأ", "لاء", "مش مهم", "خلاص", "معلش", "طيب", "تمام"):
             return
 
-        # --- اسكت
-        if text in ("اسكت", "اسكتي", "بس", "هدوء", "اقطع", "وقف", "قفي", "بلاش كلام", "اسكتي شويه"):
+        # --- اسكت (أي صيغة، وبسرعة)
+        words0 = text.split()
+        first0 = words0[0] if words0 else ""
+        if "فيديو" not in text and len(words0) <= 4 and (
+                first0 in STOP_FIRST or contains_any(text, STOP_PHRASES)):
             self.speaker.clear()
+            self.speaker.say("تحت أمرك")
             return
 
         # --- تاني / كرري
-        if text in ("تاني", "كرري", "قولي تاني", "اعدي", "قوليها تاني"):
+        if text in ("تاني", "كرر", "كرري", "قول تاني", "قولي تاني", "اعد", "اعدي", "قولها تاني"):
             if self.last_spoken:
                 self.say(self.last_spoken)
             return
@@ -1860,35 +3028,107 @@ class Brain(object):
                 self.say("لسه مكتبتش حاجة.")
             return
 
+        # --- إيه اللي سمعتيه (تشخيص)
+        if contains_any(text, ("اخر حاجه سمعتيها", "ايه اللي سمعتيه", "سمعتي ايه",
+                               "انت سمعتي ايه", "ايه اخر حاجه سمعتيها", "قولي سمعتي ايه",
+                               "سمعتيني ازاي")):
+            heard = self._prev_heard
+            if heard:
+                self.say("سمعت: %s" % heard)
+            else:
+                self.say("لسه مسمعتش حاجة.")
+            return
+
         # --- اختبار الميكروفون
         if contains_any(text, ("اختبر الميكروفون", "اختبر المايك", "جربي الميكروفون",
                                    "الميكروفون شغال", "سامعاني", "انت سامعاني", "بتسمعيني")):
             self.test_microphone()
             return
 
-        # --- اقرا الحافظة
-        if "الحافظه" in text and "اقرا" in text:
-            try:
-                import pyperclip
-                val = (pyperclip.paste() or "").strip()
-            except Exception:
-                val = ""
-            if val:
-                self.speak_text(val)
-            else:
-                self.say("الحافظة فاضية.")
-            return
 
         # --- طريقة الكتابة
-        if text in ("اكتب حرف حرف", "اكتبي حرف حرف", "اكتب بالحروف"):
+        if text in ("اكتب حرف حرف", "اكتب بالحروف"):
             self.cfg["type_method"] = "unicode"
             save_config(self.cfg)
             self.say("تمام، هكتب حرف حرف.")
             return
-        if text in ("اكتب بالحافظه", "اكتبي بالحافظه", "اكتب باللصق"):
+        if text in ("اكتب بالحافظه", "اكتب باللصق"):
             self.cfg["type_method"] = "clipboard"
             save_config(self.cfg)
             self.say("تمام، هكتب بالحافظة.")
+            return
+
+        # --- الحافظة: اقرا / احفظ / الصق
+        if "الحافظه" in text or "الحافظة" in text or "اللي نسخت" in text or "النسخ" in text:
+            val = clip_get()
+            if "احفظ" in text or "خزن" in text or "ملف" in text:
+                if not val:
+                    self.say("الحافظة فاضية.")
+                    return
+                path = save_clipboard(val)
+                if path:
+                    self.say("حفظت اللي في الحافظة في ملف %s." % path)
+                else:
+                    self.say("معرفتش أحفظ الملف.")
+                return
+            if contains_any(text, ("اكتب", "الصق", "لزق", "حط", "انقل")):
+                if not val:
+                    self.say("الحافظة فاضية.")
+                    return
+                if not self._check_writable():
+                    return
+                try:
+                    self.typer.type_text(val)
+                except Exception:
+                    log("paste clipboard failed: %s" % traceback.format_exc())
+                    self.say("معرفتش ألصق اللي في الحافظة.")
+                    return
+                self.last_typed = val
+                self.last_chunk = val
+                self.say("لصقت اللي في الحافظة.")
+                return
+            if not val:
+                self.say("الحافظة فاضية.")
+                return
+            if KEY_SCRUB_RE.search(val):
+                self.say("في الحافظة مفتاح، مش هقراه بصوت. "
+                         "قول: اقرا المفتاح من الحافظة، وأنا أحفظه.")
+                return
+            log("clipboard read: %d chars" % len(val))
+            self.speak_text(val)
+            return
+
+        # --- نافذة الكتابة
+        if contains_any(text, ("اقرا النافذه", "اقرا اللي في النافذه", "اقرا المربع",
+                               "اقرا اللي في المربع", "اقري النافذه")):
+            if self.notes is None:
+                self.say("مفيش نافذة مفتوحة. قول: افتحي نافذة الكتابة.")
+                return
+            val = (self.notes.get_text() or "").strip()
+            if val:
+                self.speak_text(val)
+            else:
+                self.say("النافذة فاضية.")
+            return
+        if contains_any(text, ("امسح النافذه", "فضي النافذه", "امسحي النافذه")):
+            if self.notes is not None and self.notes.clear():
+                self.say("مسحت النافذة.")
+            else:
+                self.say("مفيش نافذة مفتوحة.")
+            return
+        if contains_any(text, ("افتح نافذه", "افتحي نافذه", "نافذه الكتابه", "نافذه جديده",
+                               "نافذه الملاحظات", "نافذه نص")):
+            if self.notes is None:
+                self.notes = NotesWindow()
+            if self.notes.show():
+                self.say("فتحت النافذة. اكتب أو الزق فيها، وقول: اقرا النافذة.")
+            else:
+                # مفيش أدوات نافذة على الجهاز — المفكرة بديل شغال
+                try:
+                    self.launcher.open("notepad")
+                    self.say("فتحت المفكرة بدل النافذة. اكتب فيها وقول: اقرا الشاشة.")
+                except Exception:
+                    self.say("معرفتش أفتح النافذة ولا المفكرة.")
             return
 
         # --- التشغيل التلقائي
@@ -1908,27 +3148,44 @@ class Brain(object):
             return
 
         # --- التحديث
-        if any(w in text for w in ("حدثي نفسك", "حدث نفسك", "اعملي تحديث", "نزلي التحديث",
+        if contains_any(text, ("حدثي نفسك", "حدث نفسك", "اعملي تحديث", "نزلي التحديث",
                                    "جبي التحديث", "شوفي فيه تحديث")):
             self.say("بدور على تحديث.", clear=True)
             try:
-                data, remote = check_update()
+                data, remote, why = check_update()
             except Exception:
-                data, remote = None, None
-            if data and apply_update(data, remote):
+                log("manual update error: %s" % traceback.format_exc())
+                data, remote, why = None, None, "net"
+            if data and apply_update(data, remote, self.cfg):
                 self.say("نزلت النسخة %s، هحدّث نفسي وأرجع حالاً." % remote)
                 time.sleep(3)
                 relaunch(["--startup"])
                 os._exit(0)
+            if remote and _ver_tuple(remote) > _ver_tuple(VERSION):
+                self.say("فيه نسخة %s بس مش عارفة أنزلها. هجرب تاني بعدين." % remote)
+            elif why == "net":
+                self.say("مش عارفة أوصل لجيت هاب. يمكن النت واقع دلوقتي.")
             else:
-                self.say("مفيش تحديث جديد، أنا على أحدث نسخة.")
+                self.say("مفيش تحديث، أنا على نسخة %s." % VERSION)
             return
-        if any(w in text for w in ("بطلي التحديث التلقائي", "مش عايز تحديثات", "اقفلي التحديث")):
+
+        # --- إيه نسختك
+        if contains_any(text, ("ايه نسختك", "إيه نسختك", "رقم النسخه", "رقم النسخة",
+                               "نسختك كام", "انت نسخه كام", "اخر تحديث",
+                               "إيه آخر تحديث", "ايه اخر تحديث")):
+            when = self.cfg.get("installed_at") or "مش معروف"
+            note = self.cfg.get("last_check_note") or ""
+            msg = "أنا نسخة %s، اتنزلت %s." % (VERSION, when)
+            if note:
+                msg += " آخر فحص للتحديث: %s." % note
+            self.say(msg)
+            return
+        if contains_any(text, ("بطلي التحديث التلقائي", "مش عايز تحديثات", "اقفلي التحديث")):
             self.cfg["auto_update"] = False
             save_config(self.cfg)
             self.say("تمام، مش هدور على تحديثات لوحدي.")
             return
-        if any(w in text for w in ("شغلي التحديث التلقائي", "خليكي تحدثي نفسك")):
+        if contains_any(text, ("شغلي التحديث التلقائي", "خليكي تحدثي نفسك")):
             self.cfg["auto_update"] = True
             save_config(self.cfg)
             self.say("تمام، هدور على تحديثات كل شوية.")
@@ -1940,6 +3197,9 @@ class Brain(object):
             return
 
         # --- مساعدة
+        if contains_any(text, ("مساعده كامله", "مساعده مفصله", "الاوامر كلها", "شرح كامل")):
+            self.help_full()
+            return
         if contains_any(text, ("مساعده", "ساعدني", "الاوامر", "بتعملي ايه", "تعملي ايه",
                                    "ايه اللي بتعرفي تعمليه", "اوامرك")):
             self.help()
@@ -1951,7 +3211,9 @@ class Brain(object):
 
         # --- الإملاء
         m = DICTATE_RE.match(text)
-        if m or contains_any(text, ("اكتبلي", "اكتب لي", "املا لي", "املي", "سجللي")):
+        if m or contains_any(text, ("اكتبلي", "اكتب لي", "املا لي", "املي", "سجللي",
+                                     "ابدا الاملاء", "شغل الاملاء", "وضع الاملاء",
+                                     "ابدا الكتابه", "ابدء الاملاء")):
             rest = ""
             m_raw = DICTATE_RAW_RE.match(raw)
             if m_raw:
@@ -1961,26 +3223,112 @@ class Brain(object):
             self.dictating = True
             if rest:
                 body = self._dictation_text(rest)
-                if body:
+                if body and self._check_writable():
                     self.typer.type_text(body + ("" if body.endswith("\n") else " "))
+                    self.last_chunk = body
                     self.last_typed = body
-            self.say("مستعدة، اتكلم وأنا بكتب. ولما تخلص قول: خلص.", clear=True)
+            self.say("مستعدة. اتكلم، وقول «خلص» لما تخلص.", clear=True)
+            return
+
+        # --- مواصفات الجهاز
+        if contains_any(text, ("مواصفات الجهاز", "امكانيات الجهاز", "مواصفات الكمبيوتر",
+                               "امكانيات الكمبيوتر", "الجهاز فيه ايه", "قولي مواصفات")):
+            self.sys.speak_specs()
+            return
+
+        # --- الصوت
+        if contains_any(text, ("الصوت كام", "مستوي الصوت", "الصوت اد ايه", "الصوت قد ايه")):
+            self.sys.volume_report()
+            return
+        mnum = re.search(r"الصوت\s+(\d{1,3})\b", text)
+        if mnum:
+            self.sys.volume_set(int(mnum.group(1)))
+            return
+        mnum2 = re.search(r"(?:خلي|خليكي|اضبط|ظبط)\s+الصوت\s+(.+)$", text)
+        if mnum2:
+            val = parse_ar_number(mnum2.group(1))
+            if val is not None:
+                self.sys.volume_set(val)
+                return
+        if contains_any(text, ("اكتم الصوت", "كتم الصوت", "اكتمي", "mute")):
+            self.sys.mute(True)
+            return
+        if contains_any(text, ("شغل الصوت", "فك الكتم", "الغاء الكتم", "unmute")):
+            self.sys.mute(False)
+            return
+        if contains_any(text, ("علي الصوت", "ارفع الصوت", "زود الصوت", "الصوت عالي")):
+            self.sys.volume_up()
+            return
+        if contains_any(text, ("وطي الصوت", "قلل الصوت", "نزل الصوت", "الصوت واطي")):
+            self.sys.volume_down()
+            return
+
+        # --- الشاشة والديسكتوب
+        if contains_any(text, ("اقفل الشاشة", "طفي الشاشة", "الشاشة تقفل", "اغلق الشاشة")):
+            self.sys.monitor_off()
+            self.say("قفلت الشاشة")
+            return
+        if contains_any(text, ("ديسكتوب", "سطح المكتب")) and not contains_any(text, OPEN_VERBS):
+            self.sys.show_desktop()
+            self.say("رحت للديسكتوب")
+            return
+
+        # --- قفل برنامج بالاسم
+        mclose = re.match(r"^(?:اقفل|قفل|اغلق|غلق)\s+(?:البرنامج\s+)?(.+)$", text)
+        if mclose:
+            nm = mclose.group(1).strip()
+            if nm not in ("عيون", "الكمبيوتر", "الجهاز", "النافذه", "الشباك", "الصفحه",
+                          "الشاشه", "الويندوز"):
+                exe = self.launcher.exe_for(nm) or nm
+                self.sys.close_program(exe)
+                return
+
+        # --- مجلدات
+        if contains_any(text, ("مجلد", "فولدر", "folder")) and contains_any(text, OPEN_VERBS):
+            self.sys.open_folder(text)
+            return
+
+        # --- دوري على ملف
+        mfind = re.search(r"(?:دور|بحث)\s+(?:لي\s+)?(?:علي|على|عن)\s+(?:ملف\s+)?(.+)$", text)
+        if mfind:
+            q = re.sub(r"^(?:اسمه|اسمها|باسم|بتاع)\s+", "", mfind.group(1).strip())
+            self.sys.find_file(q)
+            return
+        if contains_any(text, ("افتح اول نتيجه", "افتح النتيجه الاولي", "افتح النتيجه الاولي",
+                              "افتحي اول نتيجه")):
+            self.sys.open_last_result(1)
+            return
+
+        # --- البحث في جوجل ويوتيوب
+        msearch = re.search(r"(?:بحث|ابحث|دور)\s+(?:لي\s+)?في\s+(جوجل|يوتيوب|google|youtube)\s+"
+                            r"(?:عن|علي|على)\s+(.+)$", text)
+        if msearch:
+            engine = "youtube" if "يوتيوب" in msearch.group(1) or "youtube" in msearch.group(1) else "google"
+            self.sys.web_search(msearch.group(2).strip(), engine)
             return
 
         # --- فيديوهات يوتيوب
-        if any(w in text for w in ("اقرا الفيديوهات", "اقري الفيديوهات", "الفيديوهات اللي",
-                                   "قولي الفيديوهات", "اعرضي الفيديوهات", "اقرا فيديوهات")):
+        if contains_any(text, ("اقرا الفيديوهات", "الفيديوهات اللي", "قول الفيديوهات",
+                                   "اعرض الفيديوهات", "الفيديوهات")):
             self.read_videos()
             return
         if "فيديو" in text:
-            if any(w in text for w in ("وقفي", "اوقف", "اوقفي", "اقفلي الفيديو", "بس الفيديو")):
+            if contains_any(text, ("وقف الفيديو", "اوقف", "اقفل الفيديو", "بس الفيديو")):
                 self.press_key(VK_SPACE)
                 self.say("وقفت الفيديو.")
                 return
-            if any(w in text for w in ("كملي", "كمل", "شغلي الفيديو", "شغل الفيديو")) and \
+            if False:
+                self.press_key(VK_SPACE)
+                self.say("وقفت الفيديو.")
+                return
+            if contains_any(text, ("كمل الفيديو", "شغل الفيديو")) and \
                     not re.search(r"فيديو\s+\S+", fem_normalize(text)):
                 self.press_key(VK_SPACE)
                 self.say("تمام، شغلت الفيديو.")
+                return
+            mabout = re.search(r"فيديو\s+(?:عن|علي|على)\s+(.+)$", fem_normalize(text))
+            if mabout:
+                self.youtube_play_search(mabout.group(1).strip())
                 return
             m = re.search(r"فيديو\s+(.+)$", fem_normalize(text))
             if m:
@@ -1988,7 +3336,7 @@ class Brain(object):
                 return
 
         # --- تشخيص: «جربي تفتحي كروم وقوليلي إيه حصل»
-        if any(w in text for w in ("جرب", "اختبر", "قوليلي ايه حصل", "ايه حصل")) and \
+        if contains_any(text, ("جرب", "اختبر", "قوليلي ايه حصل", "ايه حصل")) and \
                 contains_any(text, OPEN_VERBS) and "ميكروفون" not in text:
             name = extract_after_verb(text, OPEN_VERBS)
             if name:
@@ -2027,7 +3375,30 @@ class Brain(object):
             self.speak_text(content)
             return
 
-        # --- مفيش فهم: نقول له هو سمع إيه بالظبط
+        # --- مفيش فهم: نحاول نطابق بالتشابه، وبعدين نقول له هو سمع إيه بالظبط
+        if fuzzy_ok:
+            guess = fuzzy_best(text)
+            if guess and fem_normalize(normalize_ar(guess[0])) == text:
+                guess = None
+            if guess:
+                phrase, ratio = guess
+                log("fuzzy match: %r -> %r (%.2f)" % (text, phrase, ratio))
+                if ratio < 0.99:
+                    self.say("فهمت: %s" % phrase)
+                self._handle_command(fem_normalize(normalize_ar(phrase)), phrase, True, fuzzy_ok=False)
+                return
+            for cand in getattr(self, "_candidates", [])[1:4]:
+                ct = fem_normalize(normalize_ar(cand))
+                if not ct or ct == text:
+                    continue
+                g = fuzzy_best(ct, min_ratio=0.85)
+                if g:
+                    log("fuzzy from alternative: %r -> %r" % (cand, g[0]))
+                    self._handle_command(fem_normalize(normalize_ar(g[0])), g[0], True, fuzzy_ok=False)
+                    return
+        # --- كلام مفتوح أو سؤال: الحوار
+        if self.chat and self.chat.handle(text, raw):
+            return
         self.echo_unknown(raw)
 
     def press_key(self, vk):
@@ -2043,11 +3414,27 @@ class Brain(object):
             log("video_titles error: %s" % traceback.format_exc())
             titles = []
         if not titles:
-            self.say("مش لاقية فيديوهات في الصفحة. افتحي يوتيوب الأول، وبعدين قولي «اقري الفيديوهات».")
+            self.say("مش لاقية فيديوهات. افتحي يوتيوب الأول.")
             return
         self.say("لقيت %d فيديو في الصفحة." % len(titles))
         for i, (nm, _ctrl) in enumerate(titles, 1):
             self.speaker.say("%d. %s" % (i, nm))
+
+    def youtube_play_search(self, query):
+        """يبحث في يوتيوب ويشغّل أول نتيجة فعلاً."""
+        self.sys.web_search(query, "youtube")
+        self.say("بدور على %s" % query)
+        time.sleep(5)
+        try:
+            titles = self.screen.video_titles(5)
+        except Exception:
+            titles = []
+        if titles:
+            nm, ctrl = titles[0]
+            if self.screen.click_item(ctrl):
+                self.say("بشغل %s" % nm[:70])
+                return
+        self.say("فتحت نتايج البحث، قولي «شغلي الفيديو الأول».")
 
     def play_video(self, name):
         try:
@@ -2056,7 +3443,7 @@ class Brain(object):
             log("video_titles error: %s" % traceback.format_exc())
             titles = []
         if not titles:
-            self.say("مش لاقية فيديوهات في الصفحة. افتحي يوتيوب الأول.")
+            self.say("مش لاقية فيديوهات. افتحي يوتيوب الأول.")
             return
         nname = normalize_ar(name)
         idx = None
@@ -2096,9 +3483,9 @@ class Brain(object):
         if len(heard.split()) > 16:
             heard = " ".join(heard.split()[:16]) + " …"
         if heard:
-            self.say("سمعتك بتقول: %s. مش فاهمة الأمر ده. قول «مساعده»." % heard, clear=True)
+            self.say("سمعتك: %s. مش فاهمة." % heard, clear=True)
         else:
-            self.say("مسمعتش حاجة. قرّب من الميكروفون وقول تاني.", clear=True)
+            self.say("مسمعتش حاجة. قرّب من الميكروفون.", clear=True)
 
     # ---------- نوافذ وأزرار
     def _window_or_button(self, text):
@@ -2243,6 +3630,14 @@ class Brain(object):
 
     # ---------- طاقة
     def _do_power(self, action):
+        if action == "sleep":
+            self.sys.sleep()
+            self.say("تمام، الجهاز هيدخل في السكون.")
+            return
+        if action == "logoff":
+            self.sys.logoff()
+            self.say("تمام، بسجل خروج.")
+            return
         if action == "restart":
             try:
                 subprocess.Popen(["shutdown", "/r", "/t", "15"], shell=False)
@@ -2305,15 +3700,34 @@ class Brain(object):
             return 220.0
 
     def help(self):
-        self.say("أنا عيون. قولي: اكتب، وبعدها اتكلم وأنا بكتب في أي مكان. "
-                 "اقرا الشاشة، أقرا لك اللي قدامك. افتحي كروم، أو أي برنامج. "
-                 "اضغطي انتر، اضغطي على التالي، اقفلي النافذة، كبّري النافذة، روحي للتاني. "
-                 "الساعة كام، أو التاريخ. اعملي ريستارت، أو اقفلي الكمبيوتر، وأنا هسألك الأول. "
-                 "اختبر الميكروفون، عشان أقولك الصوت واضح ولا لأ. "
-                 "اسكت، عشان أسكت. اقفلي عيون، عشان أقفل. "
-                 "وأنا بحدّث نفسي لوحدي من على جيت هاب، فمش محتاج تنزّل حاجة تاني. "
-                 "وقول «مساعده» في أي وقت تسمع ده تاني.")
+        self.say("أنا عيون. قول: «اكتب» وأنا بكتب اللي بتقوله، «اقرا الشاشة»، "
+                 "«افتحي كروم»، «الساعة كام»، «اسكت»، «اقفلي عيون». "
+                 "وللتفاصيل قول «مساعده كاملة».")
 
+    def help_full(self):
+        for line in (
+            "الإملاء: «اكتب»، وبعدها اتكلم. ولما تخلص قول «خلص».",
+            "الشاشة: «اقرا الشاشة»، أو «اقرا السطر».",
+            "البرامج: «افتحي كروم»، «افتحي الوورد»، «افتحي الملفات»، «افتحي الإعدادات».",
+            "الأزرار: «اضغطي انتر»، «اضغطي على التالي»، «اضغطي على الأول».",
+            "النوافذ: «اقفلي النافذة»، «كبّري النافذة»، «صغّري النافذة»، «روحي للتاني».",
+            "يوتيوب: «افتحي يوتيوب»، «اقري الفيديوهات»، «شغلي الفيديو الأول»، «وقفي الفيديو».",
+            "الصوت: «علي الصوت»، «وطي الصوت»، «اكتمي»، «الصوت ٥٠».",
+            "الشاشة: «اقفلي الشاشة»، «روحي للديسكتوب».",
+            "الملفات: «افتحي مجلد التنزيلات»، «دوري على ملف اسمه كذا».",
+            "البحث: «ابحثي في جوجل عن كذا»، «شغلي فيديو عن كذا».",
+            "الحافظة: «اقرا اللي في الحافظة»، «احفظي اللي في الحافظة في ملف»، «اكتبي اللي في الحافظة».",
+            "نافذة: «افتحي نافذة الكتابة»، «اقري النافذة»، «امسحي النافذة».",
+            "الجهاز: «إيه مواصفات الجهاز».",
+            "الوقت: «الساعة كام»، «التاريخ».",
+            "الجهاز: «اعملي ريستارت» أو «اقفلي الكمبيوتر»، وأنا هسألك قبل ما أنفذ.",
+            "الحوار: «إزيك»، «مين عملك»، «بتعرفي تعملي إيه»، وأي سؤال — وجيميني بيرد لو المفتاح موجود.",
+            "الخصوصية: «وضع الخصوصية» يوقف الإرسال لجوجل، و«اقفلي وضع الخصوصية» يرجعه.",
+            "المفتاح: «حطي مفتاح جيميني» وبعدها «اقري المفتاح من الحافظة».",
+            "التشخيص: «اختبر الميكروفون»، «إيه اللي سمعتيه»، «جرّبي تفتحي كروم وقوليلي إيه حصل».",
+            "التحديث: «حدثي نفسك»، «إيه نسختك».",
+        ):
+            self.speaker.say(line)
 
 # ---------------------------------------------------------------- التشغيل
 
@@ -2395,9 +3809,12 @@ def missing_modules():
 
 
 UPDATE_URLS = (
-    "https://raw.githubusercontent.com/asdfg409/eyoun/main/eyoun.py",
+    # الأصول (assets) الأول — الريبو الرئيسي ممكن يبقى قديم
     "https://github.com/asdfg409/eyoun/releases/latest/download/eyoun.py",
+    "https://raw.githubusercontent.com/asdfg409/eyoun/main/eyoun.py",
 )
+
+RELEASE_API = "https://api.github.com/repos/asdfg409/eyoun/releases/latest"
 
 VERSION_RE = re.compile(r'^VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"', re.M)
 
@@ -2415,34 +3832,122 @@ def fetch_url(url, timeout=25):
         return r.read()
 
 
-def check_update():
-    """بيرجع (الملف الجديد، رقم النسخة) لو فيه نسخة أحدث على جيت هاب."""
+def _local_hash():
+    try:
+        return hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
+    except Exception:
+        return ""
+
+
+def _download_powershell(url):
+    """خطة بديلة للتنزيل لو مكتبة بايثون فشلت."""
+    if not IS_WIN:
+        raise RuntimeError("powershell not available")
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = APP_DIR / "dl_tmp.py"
+    try:
+        if tmp.is_file():
+            tmp.unlink()
+    except Exception:
+        pass
+    cmd = ("[Net.ServicePointManager]::SecurityProtocol=3072;"
+           "try{Invoke-WebRequest -UseBasicParsing -Uri '%s?v=%d' -OutFile '%s'}"
+           "catch{exit 1}" % (url, int(time.time()), tmp))
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                        "-Command", cmd], capture_output=True, timeout=180)
+    except Exception as e:
+        raise RuntimeError("powershell failed: %s" % e)
+    if not tmp.is_file():
+        raise RuntimeError("powershell produced no file")
+    data = tmp.read_bytes()
+    try:
+        tmp.unlink()
+    except Exception:
+        pass
+    return data
+
+
+def download(url, timeout=30):
+    """تنزيل مع إعادة محاولة + PowerShell كخطة بديلة."""
+    last = None
+    for _ in range(2):
+        try:
+            sep = "&" if "?" in url else "?"
+            return fetch_url("%s%sv=%d" % (url, sep, int(time.time())), timeout=timeout)
+        except Exception as e:
+            last = e
+            time.sleep(1.0)
+    try:
+        return _download_powershell(url)
+    except Exception as e:
+        log("download failed %s: %s / %s" % (url, last, e))
+        raise last or e
+
+
+def remote_tag():
+    """رقم النسخة من GitHub API — مصدر مستقل عن الملف نفسه."""
+    try:
+        data = json.loads(download(RELEASE_API, timeout=20).decode("utf-8", "replace"))
+        tag = (data.get("tag_name") or "").strip()
+        m = re.search(r"([0-9]+\.[0-9]+\.[0-9]+)", tag)
+        return m.group(1) if m else ""
+    except Exception as e:
+        log("release api failed: %s" % e)
+        return ""
+
+
+def check_update(force=False):
+    """بيرجع (الملف الجديد أو None، أعلى نسخة على النت، السبب).
+
+    السبب: new / same / net / bad
+    """
+    best = None
+    best_ver = ""
+    got_any = False
     for url in UPDATE_URLS:
         try:
-            data = fetch_url(url)
-        except Exception as e:
-            log("update check failed %s: %s" % (url, e))
+            data = download(url)
+        except Exception:
             continue
+        got_any = True
         if len(data) < 20000:
-            log("update: %s looks too small (%d)" % (url, len(data)))
+            log("update: %s too small (%d)" % (url, len(data)))
             continue
-        head = data[:300]
-        if b"#!/usr/bin/env python3" not in head:
-            log("update: %s does not look like eyoun.py" % url)
+        if b"#!/usr/bin/env python3" not in data[:300]:
+            log("update: %s is not eyoun.py" % url)
             continue
         m = VERSION_RE.search(data.decode("utf-8", "ignore"))
         if not m:
             log("update: no VERSION in %s" % url)
             continue
         remote = m.group(1)
-        log("update check: remote %s, local %s" % (remote, VERSION))
-        if _ver_tuple(remote) > _ver_tuple(VERSION):
-            return data, remote
-        return None, None
-    return None, None
+        log("update check: %s -> %s" % (url.rsplit("/", 2)[-2:], remote))
+        if best is None or _ver_tuple(remote) > _ver_tuple(best_ver):
+            best, best_ver = data, remote
+
+    tag = remote_tag()
+    tm = re.search(r"([0-9]+\.[0-9]+\.[0-9]+)", tag or "")
+    tag = tm.group(1) if tm else ""
+    if tag and (not best_ver or _ver_tuple(tag) > _ver_tuple(best_ver)):
+        best_ver = tag
+
+    if best is not None:
+        same_bytes = hashlib.sha256(best).hexdigest() == _local_hash()
+        if _ver_tuple(best_ver) > _ver_tuple(VERSION):
+            return best, best_ver, "new"
+        # نفس الرقم بس الملف مختلف => إصلاح نسخة بايظة (مش تنزيل نسخة أقدم)
+        if _ver_tuple(best_ver) == _ver_tuple(VERSION) and (force or not same_bytes):
+            return best, best_ver, "new"
+        return None, best_ver, "same"
+    if tag and _ver_tuple(tag) > _ver_tuple(VERSION):
+        return None, tag, "net"
+    if not got_any and not tag:
+        return None, "", "net"
+    return None, tag or "", "same"
 
 
-def apply_update(data, remote_version):
+def apply_update(data, remote_version, cfg=None):
     """بينزّل النسخة الجديدة مكان القديمة، بعد ما يتأكد إنها سليمة."""
     target = Path(__file__).resolve()
     try:
@@ -2458,10 +3963,13 @@ def apply_update(data, remote_version):
         try:
             os.replace(str(tmp), str(target))
         except Exception:
-            # لو الأقراص مختلفة أو الملف مقفول: نكتب فوقه مباشرة
             with open(str(target), "wb") as f:
                 f.write(data)
-        log("updated %s → %s" % (VERSION, remote_version))
+        if cfg is not None:
+            cfg["installed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            cfg["installed_version"] = remote_version
+            save_config(cfg)
+        log("updated %s -> %s" % (VERSION, remote_version))
         return True
     except Exception:
         log("update apply failed: %s" % traceback.format_exc())
@@ -2487,10 +3995,10 @@ def update_watcher(cfg, speaker, brain, interval_h=6):
                 return
             time.sleep(5)
         try:
-            data, remote = check_update()
+            data, remote, why = check_update()
         except Exception:
             data, remote = None, None
-        if data and apply_update(data, remote):
+        if data and apply_update(data, remote, cfg):
             speaker.say("نزلت تحديث جديد للنسخة %s، هحدّث نفسي وأرجع في ثانية." % remote)
             time.sleep(4)
             relaunch(["--startup"])
@@ -2562,16 +4070,26 @@ def main(argv=None):
         print("autostart removed:", ok)
         return 0 if ok else 1
     if "--check-update" in argv:
-        data, remote = check_update()
-        print("remote:", remote or "none", "| local:", VERSION)
+        data, remote, why = check_update()
+        print("remote:", remote or "none", "| local:", VERSION, "| result:", why)
         return 0
+    if cfg.get("installed_version") != VERSION:
+        cfg["installed_version"] = VERSION
+        cfg["installed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        save_config(cfg)
+    scrub_log_file()
     if "--no-update" not in argv and cfg.get("auto_update", True):
         try:
-            data, remote = check_update()
+            data, remote, why = check_update()
         except Exception:
             log("update check error: %s" % traceback.format_exc())
-            data, remote = None, None
-        if data and apply_update(data, remote):
+            data, remote, why = None, None, "net"
+        cfg["last_check_note"] = {"new": "ولقيت نسخة %s" % (remote or ""),
+                                  "same": "ومفيش تحديث",
+                                  "net": "بس مش عارفة أوصل لجيت هاب",
+                                  "bad": "بس الملف اللي نزل مش سليم"}.get(why, "")
+        save_config(cfg)
+        if data and apply_update(data, remote, cfg):
             try:
                 sp0 = Speaker(cfg)
                 sp0._speak_text("حدثت نفسي للنسخة %s، هرجع حالاً." % remote)
