@@ -20,8 +20,10 @@ import os
 import queue
 import random
 import re
+import shutil
 import subprocess
 import sys
+import urllib.request
 import threading
 import time
 import traceback
@@ -30,7 +32,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "عيون"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 IS_WIN = sys.platform.startswith("win")
 
 if IS_WIN:
@@ -62,6 +64,8 @@ DEFAULT_CONFIG = {
     "output_gate": True,
     "autostart": True,
     "echo_unknown": True,
+    "auto_update": True,
+    "update_check_hours": 6,
     "startup_delay_s": 6,
 }
 
@@ -1903,6 +1907,33 @@ class Brain(object):
             self.say("تمام، هشتغل لوحدي كل مرة تدخل الويندوز." if ok else "معرفتش أظبط التشغيل التلقائي.")
             return
 
+        # --- التحديث
+        if any(w in text for w in ("حدثي نفسك", "حدث نفسك", "اعملي تحديث", "نزلي التحديث",
+                                   "جبي التحديث", "شوفي فيه تحديث")):
+            self.say("بدور على تحديث.", clear=True)
+            try:
+                data, remote = check_update()
+            except Exception:
+                data, remote = None, None
+            if data and apply_update(data, remote):
+                self.say("نزلت النسخة %s، هحدّث نفسي وأرجع حالاً." % remote)
+                time.sleep(3)
+                relaunch(["--startup"])
+                os._exit(0)
+            else:
+                self.say("مفيش تحديث جديد، أنا على أحدث نسخة.")
+            return
+        if any(w in text for w in ("بطلي التحديث التلقائي", "مش عايز تحديثات", "اقفلي التحديث")):
+            self.cfg["auto_update"] = False
+            save_config(self.cfg)
+            self.say("تمام، مش هدور على تحديثات لوحدي.")
+            return
+        if any(w in text for w in ("شغلي التحديث التلقائي", "خليكي تحدثي نفسك")):
+            self.cfg["auto_update"] = True
+            save_config(self.cfg)
+            self.say("تمام، هدور على تحديثات كل شوية.")
+            return
+
         # --- قائمة البرامج
         if text in ("ايه البرامج", "البرامج", "ايه اللي تعرفي تفتحيه", "قائمة البرامج"):
             self.launcher.list_apps()
@@ -2280,6 +2311,7 @@ class Brain(object):
                  "الساعة كام، أو التاريخ. اعملي ريستارت، أو اقفلي الكمبيوتر، وأنا هسألك الأول. "
                  "اختبر الميكروفون، عشان أقولك الصوت واضح ولا لأ. "
                  "اسكت، عشان أسكت. اقفلي عيون، عشان أقفل. "
+                 "وأنا بحدّث نفسي لوحدي من على جيت هاب، فمش محتاج تنزّل حاجة تاني. "
                  "وقول «مساعده» في أي وقت تسمع ده تاني.")
 
 
@@ -2362,6 +2394,110 @@ def missing_modules():
     return missing
 
 
+UPDATE_URLS = (
+    "https://raw.githubusercontent.com/asdfg409/eyoun/main/eyoun.py",
+    "https://github.com/asdfg409/eyoun/releases/latest/download/eyoun.py",
+)
+
+VERSION_RE = re.compile(r'^VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"', re.M)
+
+
+def _ver_tuple(v):
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except Exception:
+        return (0,)
+
+
+def fetch_url(url, timeout=25):
+    req = urllib.request.Request(url, headers={"User-Agent": "Eyoun/%s" % VERSION})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def check_update():
+    """بيرجع (الملف الجديد، رقم النسخة) لو فيه نسخة أحدث على جيت هاب."""
+    for url in UPDATE_URLS:
+        try:
+            data = fetch_url(url)
+        except Exception as e:
+            log("update check failed %s: %s" % (url, e))
+            continue
+        if len(data) < 20000:
+            log("update: %s looks too small (%d)" % (url, len(data)))
+            continue
+        head = data[:300]
+        if b"#!/usr/bin/env python3" not in head:
+            log("update: %s does not look like eyoun.py" % url)
+            continue
+        m = VERSION_RE.search(data.decode("utf-8", "ignore"))
+        if not m:
+            log("update: no VERSION in %s" % url)
+            continue
+        remote = m.group(1)
+        log("update check: remote %s, local %s" % (remote, VERSION))
+        if _ver_tuple(remote) > _ver_tuple(VERSION):
+            return data, remote
+        return None, None
+    return None, None
+
+
+def apply_update(data, remote_version):
+    """بينزّل النسخة الجديدة مكان القديمة، بعد ما يتأكد إنها سليمة."""
+    target = Path(__file__).resolve()
+    try:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = APP_DIR / "eyoun_new.py"
+        tmp.write_bytes(data)
+        import py_compile
+        py_compile.compile(str(tmp), cfile=str(APP_DIR / "eyoun_new.pyc"), doraise=True)
+        try:
+            shutil.copy2(str(target), str(APP_DIR / "eyoun_prev.py"))
+        except Exception:
+            pass
+        try:
+            os.replace(str(tmp), str(target))
+        except Exception:
+            # لو الأقراص مختلفة أو الملف مقفول: نكتب فوقه مباشرة
+            with open(str(target), "wb") as f:
+                f.write(data)
+        log("updated %s → %s" % (VERSION, remote_version))
+        return True
+    except Exception:
+        log("update apply failed: %s" % traceback.format_exc())
+        return False
+
+
+def relaunch(args=()):
+    try:
+        subprocess.Popen([_pythonw_path(), str(Path(__file__).resolve())] + list(args),
+                         cwd=str(APP_DIR), close_fds=True)
+        log("relaunched with args %s" % (list(args),))
+        return True
+    except Exception as e:
+        log("relaunch failed: %s" % e)
+        return False
+
+
+def update_watcher(cfg, speaker, brain, interval_h=6):
+    """كل شوية بيسأل جيت هاب: فيه نسخة جديدة؟ لو فيه بيحدّث نفسه ويرجع."""
+    while not brain.quit.is_set():
+        for _ in range(int(interval_h * 3600 / 5)):
+            if brain.quit.is_set():
+                return
+            time.sleep(5)
+        try:
+            data, remote = check_update()
+        except Exception:
+            data, remote = None, None
+        if data and apply_update(data, remote):
+            speaker.say("نزلت تحديث جديد للنسخة %s، هحدّث نفسي وأرجع في ثانية." % remote)
+            time.sleep(4)
+            relaunch(["--startup"])
+            time.sleep(1)
+            os._exit(0)
+
+
 def selftest(cfg):
     import importlib
     checks = [
@@ -2425,6 +2561,24 @@ def main(argv=None):
         ok = set_autostart(False)
         print("autostart removed:", ok)
         return 0 if ok else 1
+    if "--check-update" in argv:
+        data, remote = check_update()
+        print("remote:", remote or "none", "| local:", VERSION)
+        return 0
+    if "--no-update" not in argv and cfg.get("auto_update", True):
+        try:
+            data, remote = check_update()
+        except Exception:
+            log("update check error: %s" % traceback.format_exc())
+            data, remote = None, None
+        if data and apply_update(data, remote):
+            try:
+                sp0 = Speaker(cfg)
+                sp0._speak_text("حدثت نفسي للنسخة %s، هرجع حالاً." % remote)
+            except Exception:
+                sapi_speak("حدثت نفسي، هرجع حالاً.")
+            relaunch([a for a in argv if a == "--startup"])
+            return 0
 
     if not single_instance_ok():
         log("another instance is running")
@@ -2463,6 +2617,13 @@ def main(argv=None):
     time.sleep(0.2)
     listener.start()
     recognizer.start()
+    if cfg.get("auto_update", True):
+        try:
+            threading.Thread(target=update_watcher,
+                             args=(cfg, speaker, brain, float(cfg.get("update_check_hours", 6))),
+                             daemon=True, name="updater").start()
+        except Exception as e:
+            log("updater thread failed: %s" % e)
 
     first = not (APP_DIR / "first_run_done").is_file()
     speaker.say("عيون شغالة يا عم وفيق، أنا معاك.")
