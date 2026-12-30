@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "عيون"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 IS_WIN = sys.platform.startswith("win")
 
 if IS_WIN:
@@ -59,6 +59,8 @@ DEFAULT_CONFIG = {
     "screen_max_chars": 2500,
     "speak_greeting": True,
     "output_gate": True,
+    "autostart": True,
+    "startup_delay_s": 6,
 }
 
 # ---------------------------------------------------------------- logging
@@ -1060,8 +1062,20 @@ class AppLauncher(object):
             return best
         return None
 
+    def launch_self(self):
+        try:
+            subprocess.Popen([_pythonw_path(), str(Path(__file__).resolve())],
+                             cwd=str(APP_DIR), close_fds=True)
+            log("self launch requested")
+        except Exception as e:
+            log("self launch failed: %s" % e)
+            self.speaker.say("عيون شغالة أصلاً.")
+
     def open(self, raw_name):
         name = normalize_ar(raw_name)
+        if strip_al(name) in ("عيون", "عين", "eyoun", "eyoun app"):
+            self.launch_self()
+            return
         for prefix in ("برنامج", "تطبيق", "موقع"):
             if name.startswith(prefix + " "):
                 name = name[len(prefix) + 1:].strip()
@@ -1297,6 +1311,20 @@ class Brain(object):
             save_config(self.cfg)
             self.say("تمام، هكتب بالحافظة.")
             return
+        if any(w in text for w in ("بطلي تشتغلي مع الويندوز", "مش عايزك تشتغلي مع الويندوز",
+                                   "بطلي التشغيل التلقائي", "الغي التشغيل التلقائي")):
+            self.cfg["autostart"] = False
+            save_config(self.cfg)
+            ok = set_autostart(False)
+            self.say("تمام، مش هشتغل لوحدي مع الويندوز." if ok else "معرفتش ألغي التشغيل التلقائي.")
+            return
+        if any(w in text for w in ("شغلي مع الويندوز", "خليكي تشتغلي مع الويندوز",
+                                   "شغلي التشغيل التلقائي", "اشتغلي مع الويندوز")):
+            self.cfg["autostart"] = True
+            save_config(self.cfg)
+            ok = set_autostart(True)
+            self.say("تمام، هشتغل لوحدي كل مرة تدخل الويندوز." if ok else "معرفتش أظبط التشغيل التلقائي.")
+            return
         if text in ("ايه البرامج", "البرامج", "ايه اللي تعرفي تفتحيه", "قائمة البرامج"):
             self.launcher.list_apps()
             return
@@ -1353,6 +1381,7 @@ class Brain(object):
         self.say("أنا عيون. تقدر تقولي: اكتب، وبعدها اتكلم وأنا بكتب في أي مكان. "
                  "اقرا الشاشة، أقرا لك اللي قدامك. افتح كروم، أو أي برنامج. "
                  "الساعة كام، أو التاريخ. اسكت، عشان أسكت. اقفل عيون، عشان أقفل. "
+                 "وأنا بشتغل لوحدي مع الويندوز كل مرة، من غير ما تفتحني. "
                  "وقول «مساعده» في أي وقت تسمع ده تاني.")
 
 
@@ -1367,6 +1396,72 @@ def single_instance_ok():
         return ctypes.windll.kernel32.GetLastError() != 183
     except Exception:
         return True
+
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "Eyoun"
+
+
+def _pythonw_path():
+    exe = Path(sys.executable)
+    if exe.name.lower() == "python.exe":
+        pw = exe.with_name("pythonw.exe")
+        if pw.is_file():
+            return str(pw)
+    return str(exe)
+
+
+def autostart_command():
+    return '"%s" "%s" --startup' % (_pythonw_path(), Path(__file__).resolve())
+
+
+def autostart_enabled():
+    if not IS_WIN:
+        return False
+    try:
+        import winreg
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ)
+        v, _ = winreg.QueryValueEx(k, AUTOSTART_NAME)
+        return str(v).strip() == autostart_command()
+    except Exception:
+        return False
+
+
+def set_autostart(on):
+    """تشغيل عيون تلقائي مع ويندوز من غير أي ضغطة (مفتاح Run في HKCU)."""
+    if not IS_WIN:
+        return False
+    try:
+        import winreg
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE)
+        if on:
+            winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ, autostart_command())
+            log("autostart installed: %s" % autostart_command())
+        else:
+            try:
+                winreg.DeleteValue(k, AUTOSTART_NAME)
+                log("autostart removed")
+            except FileNotFoundError:
+                pass
+        return True
+    except Exception as e:
+        log("autostart failed: %s" % e)
+        return False
+
+
+CORE_MODULES = ("edge_tts", "speech_recognition", "sounddevice", "numpy",
+                "uiautomation", "pycaw", "pyperclip", "miniaudio")
+
+
+def missing_modules():
+    import importlib
+    missing = []
+    for mod in CORE_MODULES:
+        try:
+            importlib.import_module(mod)
+        except Exception:
+            missing.append(mod)
+    return missing
 
 
 def selftest(cfg):
@@ -1424,6 +1519,14 @@ def main(argv=None):
         return 0
     if "--selftest" in argv:
         return selftest(cfg)
+    if "--install-autostart" in argv:
+        ok = set_autostart(True)
+        print("autostart:", ok)
+        return 0 if ok else 1
+    if "--remove-autostart" in argv:
+        ok = set_autostart(False)
+        print("autostart removed:", ok)
+        return 0 if ok else 1
 
     if not single_instance_ok():
         log("another instance is running")
@@ -1431,6 +1534,22 @@ def main(argv=None):
         return 0
 
     log("=== %s %s starting on %s ===" % (APP_NAME, VERSION, sys.platform))
+    if "--startup" in argv:
+        delay = float(cfg.get("startup_delay_s", 6) or 0)
+        log("logon launch, waiting %.0fs for the desktop and audio" % delay)
+        time.sleep(max(0.0, delay))
+    missing = missing_modules()
+    if missing:
+        log("missing modules: %s" % ", ".join(missing))
+    if any(m in missing for m in ("edge_tts", "speech_recognition", "sounddevice", "numpy")):
+        speak_blocking_simple("عيون مش قادرة تشتغل. فيه مكتبات ناقصة. شغّل ملف التشغيل تاني.")
+        return 2
+    if cfg.get("autostart", True):
+        try:
+            if not autostart_enabled():
+                set_autostart(True)
+        except Exception as e:
+            log("autostart check failed: %s" % e)
     speaker = Speaker(cfg)
     typer = Typer(cfg)
     screen = ScreenReader(cfg)
@@ -1446,9 +1565,8 @@ def main(argv=None):
     listener.start()
     recognizer.start()
 
-    greeting = "أهلاً يا عم وفيق، أنا عيون. جاهزة أسمعك."
     first = not (APP_DIR / "first_run_done").is_file()
-    speaker.say(greeting)
+    speaker.say("عيون شغالة يا عم وفيق، أنا معاك.")
     if first:
         time.sleep(0.5)
         brain.help()
@@ -1474,11 +1592,22 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except SystemExit:
+        raise
     except Exception:
         err = traceback.format_exc()
         log("FATAL: " + err)
+        reason = "حاجة مش معروفة"
+        if "ModuleNotFoundError" in err or "ImportError" in err:
+            reason = "فيه مكتبة ناقصة، ومحتاجة ملف التشغيل يتشغل تاني"
+        elif "PermissionError" in err:
+            reason = "مش قادرة أكتب في الملفات"
+        elif "sounddevice" in err or "PortAudio" in err or "audio" in err.lower():
+            reason = "مشكلة في الصوت أو الميكروفون"
+        elif "winreg" in err:
+            reason = "مشكلة في إعدادات الويندوز"
         try:
-            speak_blocking_simple("حصلت مشكلة في عيون، والتفاصيل اتسجلت في ملف اللوج.")
+            speak_blocking_simple("عيون وقعت. السبب: %s. التفاصيل في ملف اللوج." % reason)
         except Exception:
             pass
         sys.exit(1)
