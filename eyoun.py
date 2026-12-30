@@ -600,11 +600,15 @@ class Speaker(threading.Thread):
     def _speak_text(self, text):
         engine = self.cfg.get("tts_engine", "edge")
         if engine == "edge":
-            try:
-                self._speak_online(text)
-                return
-            except Exception as e:
-                log("edge-tts failed (%s) → SAPI" % e)
+            for attempt in (1, 2):
+                try:
+                    self._speak_online(text)
+                    return
+                except Exception as e:
+                    log("edge-tts attempt %d failed (%s)" % (attempt, e))
+                    if attempt == 1:
+                        time.sleep(2.0)   # النت بيكون لسه صاحي أول ما الجهاز يقوم
+            log("edge-tts failed twice → SAPI fallback")
         sapi_speak(text)
 
     # ---- thread
