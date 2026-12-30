@@ -1,0 +1,1484 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+عيون (Eyoun) — مساعد صوتي عربي على ويندوز.
+مصمم لوفيق: كفيف، من غير إيدين، كل التعامل بالصوت.
+
+الأوامر الأساسية:
+  اكتب ...        → يملي ويكتب في المكان اللي المؤشر فيه
+  اقرا الشاشة     → يقرا نص النافذة الحالية
+  افتح <برنامج>   → يفتح البرنامج بالاسم
+  الساعة كام     → الوقت والتاريخ
+  اسكت            → يوقف الكلام
+  اقفل عيون      → يقفل البرنامج
+"""
+
+import base64
+import hashlib
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import wave
+from datetime import datetime
+from pathlib import Path
+
+APP_NAME = "عيون"
+VERSION = "0.1.0"
+IS_WIN = sys.platform.startswith("win")
+
+if IS_WIN:
+    _base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Eyoun"
+else:
+    _base = Path.home() / ".eyoun"
+APP_DIR = _base
+LOG_PATH = APP_DIR / "eyoun.log"
+CONFIG_PATH = APP_DIR / "config.json"
+CACHE_DIR = APP_DIR / "tts_cache"
+
+DEFAULT_CONFIG = {
+    "voice": "ar-EG-SalmaNeural",
+    "rate": "+0%",
+    "volume": "+0%",
+    "pitch": "+0Hz",
+    "asr_language": "ar-EG",
+    "asr_engine": "google",
+    "tts_engine": "edge",
+    "type_method": "clipboard",
+    "wake_word": "",
+    "silence_ms": 700,
+    "max_utterance_s": 20,
+    "min_utterance_s": 0.35,
+    "vad_multiplier": 3.0,
+    "vad_min_rms": 220,
+    "screen_max_chars": 2500,
+    "speak_greeting": True,
+    "output_gate": True,
+}
+
+# ---------------------------------------------------------------- logging
+
+_log_lock = threading.Lock()
+
+
+def log(msg):
+    line = "[%s] %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
+    with _log_lock:
+        try:
+            APP_DIR.mkdir(parents=True, exist_ok=True)
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+        try:
+            if sys.stdout is not None:
+                print(line, flush=True)
+        except Exception:
+            pass
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    for path in (CONFIG_PATH, Path(__file__).with_name("config.json")):
+        try:
+            if path.is_file():
+                with open(path, "r", encoding="utf-8") as f:
+                    cfg.update(json.load(f))
+                break
+        except Exception as e:
+            log("config read failed %s: %s" % (path, e))
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log("config save failed: %s" % e)
+
+
+# ---------------------------------------------------------------- Arabic text
+
+TASHKEEL_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def normalize_ar(text):
+    """تطبيع النص العربي: توحيد الهمزات والتاء المربوطة والياء، شيل التشكيل."""
+    if not text:
+        return ""
+    t = text.translate(AR_DIGITS)
+    t = TASHKEEL_RE.sub("", t)
+    for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ٱ", "ا"), ("ى", "ي"),
+                 ("ة", "ه"), ("ؤ", "و"), ("ئ", "ي"), ("ء", "")):
+        t = t.replace(a, b)
+    t = t.replace("ـ", "")
+    t = re.sub(r"[^\w\s\u0600-\u06FF]", " ", t)
+    t = re.sub(r"\s+", " ", t)
+    return t.strip().lower()
+
+
+def strip_al(word):
+    w = word
+    while w.startswith("ال") and len(w) > 3:
+        w = w[2:]
+    return w
+
+
+# ---------------------------------------------------------------- numbers
+
+_ONES = ["صفر", "واحد", "اتنين", "تلاتة", "أربعة", "خمسة", "ستة", "سبعة", "تمانية", "تسعة"]
+_TEENS = ["عشرة", "حداشر", "اتناشر", "تلاتاشر", "أربعتاشر", "خمستاشر", "ستاشر",
+          "سبعتاشر", "تمنتاشر", "تسعتاشر"]
+_TENS = ["", "عشرة", "عشرين", "تلاتين", "أربعين", "خمسين", "ستين", "سبعين", "تمانين", "تسعين"]
+_HUNDREDS = ["", "مية", "ميتين", "تلتمية", "أربعمية", "خمسمية", "ستمية", "سبعمية",
+             "تمنممية", "تسعمية"]
+
+
+def ar_num(n):
+    """رقم بالعامية المصرية."""
+    n = int(n)
+    if n < 0:
+        return "سالب " + ar_num(-n)
+    if n < 10:
+        return _ONES[n]
+    if n < 20:
+        return _TEENS[n - 10]
+    if n < 100:
+        t, o = divmod(n, 10)
+        return (_ONES[o] + " و" + _TENS[t]) if o else _TENS[t]
+    if n < 1000:
+        h, r = divmod(n, 100)
+        return _HUNDREDS[h] + (" و" + ar_num(r) if r else "")
+    if n < 10000:
+        th, r = divmod(n, 1000)
+        if th == 1:
+            head = "ألف"
+        elif th == 2:
+            head = "ألفين"
+        else:
+            head = ar_num(th) + " آلاف"
+        return head + (" و" + ar_num(r) if r else "")
+    return str(n)
+
+
+_WEEKDAYS = ["الاتنين", "التلات", "الأربع", "الخميس", "الجمعة", "السبت", "الحد"]
+_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس",
+           "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
+
+
+def time_words(now=None):
+    now = now or datetime.now()
+    h, m = now.hour, now.minute
+    if 4 <= h < 12:
+        period = "الصبح"
+    elif 12 <= h < 17:
+        period = "بعد الضهر"
+    elif 17 <= h < 21:
+        period = "بالليل"
+    else:
+        period = "بالليل"
+    h12 = h % 12 or 12
+    if m == 0:
+        minute = ""
+    elif m == 15:
+        minute = " و ربع"
+    elif m == 30:
+        minute = " و نص"
+    elif m == 45:
+        minute = " إلا ربع"
+        h12 = h12 % 12 + 1
+    elif m == 1:
+        minute = " و دقيقة"
+    elif m == 2:
+        minute = " و دقيقتين"
+    elif 3 <= m <= 10:
+        minute = " و " + ar_num(m) + " دقايق"
+    else:
+        minute = " و " + ar_num(m) + " دقيقة"
+    return "الساعة دلوقتي %s%s %s" % (ar_num(h12), minute, period)
+
+
+def date_words(now=None):
+    now = now or datetime.now()
+    wd = _WEEKDAYS[now.weekday()]
+    mon = _MONTHS[now.month - 1]
+    return "النهارده %s %s %s، سنة %s" % (wd, ar_num(now.day), mon, ar_num(now.year))
+
+
+# التقويم الهجري (حسابي تقريبي، ممكن يفرق يوم)
+def hijri_words(now=None):
+    now = now or datetime.now()
+    y, m, d = now.year, now.month, now.day
+    if m < 3:
+        y -= 1
+        m += 12
+    a = int(y / 100)
+    b = 2 - a + int(a / 4)
+    if y > 1582 or (y == 1582 and (m > 10 or (m == 10 and d >= 15))):
+        jd = int(365.25 * (y + 4716)) + int(30.6001 * (m + 1)) + d + b - 1524.5
+    else:
+        jd = int(365.25 * (y + 4716)) + int(30.6001 * (m + 1)) + d - 1524.5
+    jd = int(jd) + 0.5
+    l0 = int(jd) - 1948440 + 10632
+    n = int((l0 - 1) / 10631)
+    l0 = l0 - 10631 * n + 354
+    j = int((10985 - l0) / 5316) * int((50 * l0) / 17719) + int(l0 / 5670) * int((43 * l0) / 15238)
+    l0 = l0 - int((30 - j) / 15) * int((17719 * j) / 50) - int(j / 16) * int((15238 * j) / 43) + 29
+    hm = int((24 * l0) / 709)
+    hd = l0 - int((709 * hm) / 24)
+    hy = 30 * n + j - 30
+    hmonths = ["محرم", "صفر", "ربيع الأول", "ربيع التاني", "جمادى الأولى", "جمادى التانية",
+               "رجب", "شعبان", "رمضان", "شوال", "ذو القعدة", "ذو الحجة"]
+    if 1 <= hm <= 12:
+        return "والهجري تقريباً %s %s %s" % (ar_num(hd), hmonths[hm - 1], ar_num(hy))
+    return ""
+
+
+# ---------------------------------------------------------------- Windows input
+
+if IS_WIN:
+    import ctypes
+    from ctypes import wintypes
+
+    ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ULONG_PTR)]
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+    class HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD),
+                    ("wParamH", wintypes.WORD)]
+
+    class _INPUTunion(ctypes.Union):
+        _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("union", _INPUTunion)]
+
+    KEYEVENTF_KEYUP = 0x0002
+    KEYEVENTF_UNICODE = 0x0004
+    INPUT_KEYBOARD = 1
+
+    def _send_inputs(events):
+        n = len(events)
+        if not n:
+            return
+        arr = (INPUT * n)(*events)
+        ctypes.windll.user32.SendInput(n, arr, ctypes.sizeof(INPUT))
+
+    def _kbd_unicode(ch):
+        code = ord(ch)
+        down = INPUT(type=INPUT_KEYBOARD, union=_INPUTunion(
+            ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, 0)))
+        up = INPUT(type=INPUT_KEYBOARD, union=_INPUTunion(
+            ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)))
+        return [down, up]
+
+    def _kbd_vk(vk, up=False):
+        flags = KEYEVENTF_KEYUP if up else 0
+        return INPUT(type=INPUT_KEYBOARD, union=_INPUTunion(ki=KEYBDINPUT(vk, 0, flags, 0, 0)))
+
+    VK_BACK = 0x08
+    VK_RETURN = 0x0D
+    VK_CTRL = 0x11
+    VK_V = 0x56
+    VK_Z = 0x5A
+    VK_HOME = 0x24
+    VK_SHIFT = 0x10
+    VK_END = 0x23
+    VK_DELETE = 0x2E
+
+    def send_unicode(text):
+        """كتابة النص حرف حرف عن طريق SendInput (بيخلي NVDA يقرا الحروف)."""
+        events = []
+        for ch in text:
+            if ch == "\n":
+                events.append(_kbd_vk(VK_RETURN))
+                events.append(_kbd_vk(VK_RETURN, True))
+            elif ch == "\t":
+                events.append(_kbd_vk(0x09))
+                events.append(_kbd_vk(0x09, True))
+            else:
+                events.extend(_kbd_unicode(ch))
+        for i in range(0, len(events), 40):
+            _send_inputs(events[i:i + 40])
+            time.sleep(0.01)
+
+    def send_combo(mods, vk):
+        events = [_kbd_vk(m) for m in mods] + [_kbd_vk(vk), _kbd_vk(vk, True)]
+        events += [_kbd_vk(m, True) for m in reversed(mods)]
+        _send_inputs(events)
+
+    def send_key(vk):
+        _send_inputs([_kbd_vk(vk), _kbd_vk(vk, True)])
+
+    def get_foreground_title():
+        try:
+            hwnd = ctypes.windll.user32.GetForegroundWindow()
+            n = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+            buf = ctypes.create_unicode_buffer(n + 1)
+            ctypes.windll.user32.GetWindowTextW(hwnd, buf, n + 1)
+            return buf.value
+        except Exception:
+            return ""
+
+    _tls = threading.local()
+
+    def com_init():
+        """تهيئة COM في الثريد الحالي (لازم قبل أي حاجة صوتية أو UIA)."""
+        try:
+            import comtypes
+            comtypes.CoInitialize()
+        except Exception:
+            pass
+
+    def _meter():
+        m = getattr(_tls, "meter", "unset")
+        if m != "unset":
+            return m
+        m = None
+        try:
+            from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+            from comtypes import CLSCTX_ALL
+            from ctypes import cast, POINTER
+            dev = AudioUtilities.GetSpeakers()
+            iface = dev.Activate(IAudioMeterInformation._iid_, CLSCTX_ALL, None)
+            m = cast(iface, POINTER(IAudioMeterInformation))
+        except Exception as e:
+            log("output meter unavailable: %s" % e)
+        _tls.meter = m
+        return m
+
+    def output_peak():
+        """أعلى مستوى صوت خارج من السماعة دلوقتي (لمعرفة إن NVDA أو صوت تاني بيتكلم)."""
+        m = _meter()
+        if m is None:
+            return 0.0
+        try:
+            return float(m.GetPeakValue())
+        except Exception:
+            return 0.0
+else:  # غير ويندوز: بدائل بسيطة عشان الاختبارات
+    def send_unicode(text):
+        raise RuntimeError("غير مدعوم على غير ويندوز")
+
+    def send_combo(mods, vk):
+        raise RuntimeError("غير مدعوم على غير ويندوز")
+
+    def send_key(vk):
+        raise RuntimeError("غير مدعوم على غير ويندوز")
+
+    def com_init():
+        pass
+
+    def get_foreground_title():
+        return ""
+
+    def output_peak():
+        return 0.0
+
+
+# ---------------------------------------------------------------- الكتابة
+
+class Typer(object):
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def type_text(self, text):
+        if not text:
+            return
+        method = self.cfg.get("type_method", "clipboard")
+        if method == "unicode":
+            try:
+                send_unicode(text)
+                return
+            except Exception as e:
+                log("unicode typing failed: %s" % e)
+        try:
+            import pyperclip
+            old = None
+            try:
+                old = pyperclip.paste()
+            except Exception:
+                old = None
+            pyperclip.copy(text)
+            time.sleep(0.08)
+            send_combo([VK_CTRL], VK_V)
+            time.sleep(0.45)
+            if old is not None:
+                try:
+                    pyperclip.copy(old)
+                except Exception:
+                    pass
+        except Exception as e:
+            log("clipboard typing failed: %s" % e)
+            send_unicode(text)
+
+    def backspace(self, n=1):
+        for _ in range(max(1, min(int(n), 200))):
+            send_key(VK_BACK)
+            time.sleep(0.02)
+
+    def backspace_word(self, n=1):
+        for _ in range(max(1, min(int(n), 50))):
+            send_combo([VK_CTRL], VK_BACK)
+            time.sleep(0.02)
+
+    def undo(self):
+        send_combo([VK_CTRL], VK_Z)
+
+    def enter(self):
+        send_key(VK_RETURN)
+
+
+# ---------------------------------------------------------------- الكلام (TTS)
+
+def _ps_run(script):
+    """تشغيل سطر PowerShell بطريقة آمنة للعربي (EncodedCommand)."""
+    b64 = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    creation = 0x08000000 if IS_WIN else 0
+    return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                           "-EncodedCommand", b64],
+                          capture_output=True, creationflags=creation, timeout=120)
+
+
+def sapi_speak(text, rate=0):
+    """كلام بديل من غير إنترنت عن طريق صوت ويندوز (System.Speech)."""
+    if not IS_WIN:
+        log("SAPI: %s" % text)
+        return
+    tmp = APP_DIR / "say.txt"
+    try:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+    except Exception as e:
+        log("sapi tmp write failed: %s" % e)
+        return
+    p = str(tmp).replace("'", "''")
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "Add-Type -AssemblyName System.Speech;"
+        "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+        "$s.Rate=%d;"
+        "$ar=@($s.GetInstalledVoices()|Where-Object {$_.VoiceInfo.Culture.Name -like 'ar*'});"
+        "if($ar.Count -gt 0){$s.SelectVoice($ar[0].VoiceInfo.Name)};"
+        "$t=Get-Content -Raw -Encoding UTF8 '%s';"
+        "$s.Speak($t);" % (int(rate), p)
+    )
+    try:
+        _ps_run(script)
+    except Exception as e:
+        log("sapi speak failed: %s" % e)
+
+
+def speak_blocking_simple(text):
+    """كلام فوري من غير أي مكتبات — للرسائل الحرجة قبل تشغيل البرنامج."""
+    sapi_speak(text)
+
+
+class Speaker(threading.Thread):
+    """طابور كلام: بيستنى سكوت السماعة (NVDA) قبل ما يتكلم، وبيوقف الاستماع وهو بيتكلم."""
+
+    def __init__(self, cfg):
+        threading.Thread.__init__(self, name="speaker", daemon=True)
+        self.cfg = cfg
+        self.q = queue.Queue()
+        self.speaking = threading.Event()
+        self._stop = threading.Event()
+        self._interrupt = threading.Event()
+        self._lock = threading.Lock()
+        self.last_text = ""
+        self._np = None
+        self._sd = None
+
+    # ---- queue
+    def say(self, text, clear=False):
+        text = (text or "").strip()
+        if not text:
+            return
+        if clear:
+            self.clear()
+        self.last_text = text
+        self.q.put(text)
+
+    def say_many(self, parts):
+        for p in parts:
+            self.say(p)
+
+    def clear(self):
+        try:
+            while True:
+                self.q.get_nowait()
+        except queue.Empty:
+            pass
+        self._interrupt.set()
+        self._stop_playback()
+
+    def _stop_playback(self):
+        try:
+            if self._sd is not None:
+                self._sd.stop()
+        except Exception:
+            pass
+
+    def busy(self):
+        return self.speaking.is_set() or not self.q.empty()
+
+    # ---- audio out helpers
+    def _quiet_before_speaking(self, max_wait=25.0):
+        if not self.cfg.get("output_gate", True):
+            return
+        t0 = time.time()
+        while time.time() - t0 < max_wait:
+            if output_peak() < 0.004:
+                time.sleep(0.15)
+                if output_peak() < 0.004:
+                    return
+            time.sleep(0.1)
+
+    def _play_pcm(self, samples, rate):
+        import sounddevice as sd
+        import numpy as np
+        self._sd = sd
+        arr = np.array(samples, dtype=np.int16)
+        sd.play(arr, rate)
+        try:
+            sd.wait()
+        except Exception:
+            pass
+
+    def _synthesize(self, text):
+        """ملف mp3 من edge-tts (مع كاش)."""
+        key = hashlib.sha1(("%s|%s|%s|%s" % (self.cfg.get("voice"), self.cfg.get("rate"),
+                                            self.cfg.get("volume"), text)).encode("utf-8")).hexdigest()
+        path = CACHE_DIR / (key + ".mp3")
+        if path.is_file() and path.stat().st_size > 500:
+            return path
+        import asyncio
+        import edge_tts
+
+        async def gen():
+            comm = edge_tts.Communicate(text, self.cfg.get("voice", "ar-EG-SalmaNeural"),
+                                        rate=self.cfg.get("rate", "+0%"),
+                                        volume=self.cfg.get("volume", "+0%"),
+                                        pitch=self.cfg.get("pitch", "+0Hz"))
+            await comm.save(str(path))
+
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".part")
+        asyncio.run(gen())
+        if path.is_file() and path.stat().st_size > 500:
+            return path
+        raise RuntimeError("edge-tts produced no audio")
+
+    def _speak_online(self, text):
+        import miniaudio
+        path = self._synthesize(text)
+        dec = miniaudio.decode_file(str(path), output_format=miniaudio.SampleFormat.SIGNED16,
+                                    nchannels=1, sample_rate=24000)
+        if self._interrupt.is_set():
+            return
+        self._play_pcm(dec.samples, dec.sample_rate)
+
+    def _speak_text(self, text):
+        engine = self.cfg.get("tts_engine", "edge")
+        if engine == "edge":
+            try:
+                self._speak_online(text)
+                return
+            except Exception as e:
+                log("edge-tts failed (%s) → SAPI" % e)
+        sapi_speak(text)
+
+    # ---- thread
+    def run(self):
+        if IS_WIN:
+            com_init()
+        log("speaker started")
+        while not self._stop.is_set():
+            try:
+                text = self.q.get(timeout=0.3)
+            except queue.Empty:
+                continue
+            if self._interrupt.is_set():
+                self._interrupt.clear()
+                continue
+            self.speaking.set()
+            try:
+                self._quiet_before_speaking()
+                if not self._interrupt.is_set():
+                    self._speak_text(text)
+            except Exception as e:
+                log("speak error: %s" % traceback.format_exc())
+            finally:
+                self.speaking.clear()
+                try:
+                    self.q.task_done()
+                except Exception:
+                    pass
+
+    def shutdown(self):
+        self._stop.set()
+        self.clear()
+
+
+# ---------------------------------------------------------------- السماع (VAD)
+
+SAMPLE_RATE = 16000
+BLOCK_MS = 30
+BLOCK = int(SAMPLE_RATE * BLOCK_MS / 1000)
+
+
+class Listener(threading.Thread):
+    """بيسمع دايمًا، وبيقطع الكلام لما حد يتكلم، ومش بيسمع وهو أو NVDA بيتكلموا."""
+
+    def __init__(self, cfg, speaker, out_queue):
+        threading.Thread.__init__(self, name="listener", daemon=True)
+        self.cfg = cfg
+        self.speaker = speaker
+        self.out = out_queue
+        self._stop = threading.Event()
+        self.threshold = float(cfg.get("vad_min_rms", 220))
+        self.noise = 0.0
+        self.running = False
+
+    def shutdown(self):
+        self._stop.set()
+
+    def _calibrate(self, stream, np):
+        vals = []
+        for _ in range(25):
+            data, _ = stream.read(BLOCK)
+            vals.append(float(np.sqrt(np.mean(np.square(data.astype(np.float32))))))
+        vals.sort()
+        self.noise = vals[len(vals) // 2] if vals else 0.0
+        mult = float(self.cfg.get("vad_multiplier", 3.0))
+        self.threshold = max(float(self.cfg.get("vad_min_rms", 220)), self.noise * mult)
+        log("mic calibration: noise=%.0f threshold=%.0f" % (self.noise, self.threshold))
+
+    def run(self):
+        if IS_WIN:
+            com_init()
+        try:
+            import numpy as np
+            import sounddevice as sd
+        except Exception as e:
+            log("listener disabled, missing audio libs: %s" % e)
+            return
+        silence_blocks = int(float(self.cfg.get("silence_ms", 700)) / BLOCK_MS)
+        max_blocks = int(float(self.cfg.get("max_utterance_s", 20)) * 1000 / BLOCK_MS)
+        min_bytes = int(float(self.cfg.get("min_utterance_s", 0.35)) * SAMPLE_RATE) * 2
+        gate = bool(self.cfg.get("output_gate", True))
+        try:
+            stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16",
+                                    blocksize=BLOCK)
+            stream.start()
+        except Exception as e:
+            log("cannot open microphone: %s" % e)
+            self.speaker.say("مش قادرة أفتح الميكروفون. اتأكد إنه متوصل.")
+            return
+        self.running = True
+        self._calibrate(stream, np)
+        log("listener started")
+        speech = False
+        buf = []
+        silence_run = 0
+        quiet_since = time.time()
+        while not self._stop.is_set():
+            try:
+                data, overflow = stream.read(BLOCK)
+            except Exception as e:
+                log("mic read error: %s" % e)
+                time.sleep(0.3)
+                continue
+            now = time.time()
+            blocked = self.speaker.speaking.is_set() or (gate and output_peak() > 0.004)
+            if blocked:
+                if speech:
+                    speech = False
+                    buf = []
+                silence_run = 0
+                quiet_since = now
+                continue
+            if now - quiet_since < 0.25:      # هدنة بعد أي صوت خارج
+                silence_run = 0
+                continue
+            rms = float(np.sqrt(np.mean(np.square(data.astype(np.float32)))))
+            if rms > self.threshold:
+                if not speech:
+                    speech = True
+                    buf = []
+                buf.append(data.copy())
+                silence_run = 0
+            elif speech:
+                buf.append(data.copy())
+                silence_run += 1
+            if speech and (silence_run >= silence_blocks or len(buf) >= max_blocks):
+                pcm = b"".join(b.tobytes() for b in buf)
+                speech = False
+                buf = []
+                silence_run = 0
+                if len(pcm) >= min_bytes:
+                    self.out.put(pcm)
+        try:
+            stream.stop()
+            stream.close()
+        except Exception:
+            pass
+        self.running = False
+        log("listener stopped")
+
+
+# ---------------------------------------------------------------- التعرف على الكلام
+
+class Recognizer(threading.Thread):
+    def __init__(self, cfg, speaker, in_queue, brain):
+        threading.Thread.__init__(self, name="recognizer", daemon=True)
+        self.cfg = cfg
+        self.speaker = speaker
+        self.inq = in_queue
+        self.brain = brain
+        self._stop = threading.Event()
+        self.fails = 0
+        self.warned = False
+
+    def shutdown(self):
+        self._stop.set()
+
+    def _to_audio_data(self, pcm):
+        import speech_recognition as sr
+        return sr.AudioData(pcm, SAMPLE_RATE, 2)
+
+    def recognize(self, pcm):
+        import speech_recognition as sr
+        rec = sr.Recognizer()
+        audio = self._to_audio_data(pcm)
+        engine = self.cfg.get("asr_engine", "google")
+        if engine == "vosk":
+            return self._recognize_vosk(pcm)
+        return rec.recognize_google(audio, language=self.cfg.get("asr_language", "ar-EG"))
+
+    def _recognize_vosk(self, pcm):
+        import json as _json
+        from vosk import Model, KaldiRecognizer
+        model_dir = APP_DIR / "vosk-model"
+        if not model_dir.is_dir():
+            raise RuntimeError("مفيش موديل فوسك")
+        if not hasattr(self, "_vosk"):
+            self._vosk = KaldiRecognizer(Model(str(model_dir)), SAMPLE_RATE)
+        r = self._vosk
+        r.AcceptWaveform(pcm)
+        return _json.loads(r.FinalResult()).get("text", "")
+
+    def run(self):
+        import speech_recognition as sr
+        log("recognizer started")
+        while not self._stop.is_set():
+            try:
+                pcm = self.inq.get(timeout=0.4)
+            except queue.Empty:
+                continue
+            t0 = time.time()
+            try:
+                text = self.recognize(pcm)
+                self.fails = 0
+                self.warned = False
+                text = (text or "").strip()
+                if text:
+                    log("heard: %s (%.1fs)" % (text, time.time() - t0))
+                    self.brain.handle(text)
+                else:
+                    log("heard nothing usable")
+            except sr.UnknownValueError:
+                log("asr: unclear speech")
+            except sr.RequestError as e:
+                self.fails += 1
+                log("asr request error (%d): %s" % (self.fails, e))
+                if self.fails >= 3 and not self.warned:
+                    self.warned = True
+                    self.speaker.say("مش عارفة أفهم الكلام. يمكن الإنترنت واقع.")
+            except Exception as e:
+                log("asr error: %s" % traceback.format_exc())
+            finally:
+                try:
+                    self.inq.task_done()
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------- قراية الشاشة
+
+TEXT_TYPES = ("TextControl", "EditControl", "DocumentControl", "ListItemControl",
+              "HyperlinkControl", "ButtonControl", "MenuItemControl", "TabItemControl",
+              "ComboBoxControl", "CheckBoxControl", "RadioButtonControl", "DataItemControl")
+
+
+class ScreenReader(object):
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.auto = None
+
+    def _uia(self):
+        if self.auto is None:
+            if IS_WIN:
+                com_init()
+            import uiautomation as auto
+            auto.SetGlobalSearchTimeout(2.0)
+            self.auto = auto
+        return self.auto
+
+    @staticmethod
+    def _ctrl_text(ctrl, limit=4000):
+        out = []
+        try:
+            tp = ctrl.GetTextPattern()
+            if tp:
+                t = tp.DocumentRange.GetText(limit)
+                if t:
+                    out.append(t)
+        except Exception:
+            pass
+        if not out:
+            try:
+                vp = ctrl.GetValuePattern()
+                if vp and vp.Value:
+                    out.append(vp.Value)
+            except Exception:
+                pass
+        if not out:
+            try:
+                if ctrl.Name:
+                    out.append(ctrl.Name)
+            except Exception:
+                pass
+        return "\n".join(x.strip() for x in out if x and x.strip())
+
+    def _walk(self, ctrl, out, budget, depth=0):
+        if budget[0] <= 0 or depth > 6:
+            return
+        try:
+            children = ctrl.GetChildren()
+        except Exception:
+            return
+        for ch in children:
+            if budget[0] <= 0:
+                return
+            budget[0] -= 1
+            try:
+                ct = ch.ControlTypeName
+                name = (ch.Name or "").strip()
+            except Exception:
+                continue
+            if name and ct in TEXT_TYPES:
+                if not out or out[-1] != name:
+                    out.append(name)
+            if ct in ("DocumentControl", "PaneControl", "GroupControl", "ListControl"):
+                self._walk(ch, out, budget, depth + 1)
+
+    def read(self, focus_only=False):
+        auto = self._uia()
+        max_chars = int(self.cfg.get("screen_max_chars", 2500))
+        title = get_foreground_title()
+        focus_name = ""
+        focus_text = ""
+        try:
+            f = auto.GetFocusedControl()
+            if f is not None:
+                try:
+                    focus_name = (f.Name or "").strip()
+                except Exception:
+                    focus_name = ""
+                focus_text = self._ctrl_text(f, 1500)
+        except Exception as e:
+            log("uia focus failed: %s" % e)
+        if focus_only:
+            bits = []
+            if focus_name and focus_name != focus_text:
+                bits.append(focus_name)
+            if focus_text:
+                bits.append(focus_text)
+            return "\n".join(bits) or "مفيش حاجة واضحة تحت المؤشر."
+        body = ""
+        try:
+            win = auto.GetForegroundControl()
+            if win is not None:
+                doc = None
+                try:
+                    for ch in win.GetChildren()[:6]:
+                        if ch.ControlTypeName == "DocumentControl":
+                            doc = ch
+                            break
+                except Exception:
+                    doc = None
+                target = doc or win
+                body = self._ctrl_text(target, max_chars)
+                if len(body) < 40:
+                    items = []
+                    self._walk(win, items, [180])
+                    walked = "\n".join(items)
+                    if len(walked) > len(body):
+                        body = walked
+        except Exception as e:
+            log("uia window read failed: %s" % e)
+        parts = []
+        if title:
+            parts.append("النافذة: " + title)
+        if focus_name and focus_name not in body:
+            parts.append("التركيز على: " + focus_name)
+        if focus_text and focus_text not in body:
+            parts.append(focus_text)
+        if body:
+            parts.append(body)
+        text = "\n".join(parts).strip()
+        if not text:
+            return "مش لاقية نص أقراه في النافذة اللي قدامك."
+        if len(text) > max_chars:
+            text = text[:max_chars] + " ... و فيه باقي كتير"
+        return text
+
+
+def split_for_speech(text, size=260):
+    """تقسيم النص لجمل قصيرة عشان الكلام يبقى سلس وممكن يتوقف في أي لحظة."""
+    text = re.sub(r"[ \t]+", " ", text.replace("\r", "\n"))
+    chunks = []
+    for line in text.split("\n"):
+        line = line.strip()
+        while len(line) > size:
+            cut = max(line.rfind("،", 0, size), line.rfind(".", 0, size),
+                      line.rfind("؟", 0, size), line.rfind(" ", 0, size))
+            if cut < size // 2:
+                cut = size
+            chunks.append(line[:cut + 1].strip())
+            line = line[cut + 1:].strip()
+        if line:
+            chunks.append(line)
+    return [c for c in chunks if c]
+
+
+# ---------------------------------------------------------------- فتح البرامج
+
+APPS = [
+    (["كروم", "جوجل كروم", "جوجل", "chrome", "google"], "chrome"),
+    (["ادج", "ايدج", "مايكروسوفت ادج", "edge", "browser"], "msedge"),
+    (["فايرفوكس", "فيرفوكس", "firefox"], "firefox"),
+    (["نوت باد", "المفكره", "دفتر", "مفكره", "notepad"], "notepad"),
+    (["الرسام", "بينت", "paint", "رسام"], "mspaint"),
+    (["الاله الحاسبه", "الحاسبه", "حاسبه", "كالكوليتور", "calculator", "calc"], "calc"),
+    (["الاعدادات", "الضبط", "settings"], "ms-settings:"),
+    (["الملفات", "مستكشف الملفات", "explorer", "الويندوز", "الدرايفات", "البارتشنات"], "explorer"),
+    (["الموجه", "الكوماند", "موجه الاوامر", "التيرمنال", "cmd", "powershell", "command"], "cmd"),
+    (["وورد", "الوورد", "مايكروسوفت وورد", "word"], "winword"),
+    (["اكسل", "الاكسل", "اكسيل", "excel"], "excel"),
+    (["باوربوينت", "العرض", "powerpoint"], "powerpnt"),
+    (["اوت لوك", "الاوت لوك", "outlook", "الميل"], "outlook"),
+    (["الواتس", "واتساب", "واتس", "whatsapp"], "whatsapp:"),
+    (["التلجرام", "تليجرام", "telegram"], "tg:"),
+    (["الفيسبوك", "فيس بوك", "facebook"], "https://www.facebook.com"),
+    (["يوتيوب", "اليوتيوب", "youtube"], "https://www.youtube.com"),
+    (["جيميل", "الجيميل", "البريد", "الميل", "gmail"], "https://mail.google.com"),
+    (["جيت هاب", "جيتهاب", "github"], "https://github.com"),
+    (["انستجرام", "انستقرام", "instagram"], "https://www.instagram.com"),
+    (["تويتر", "twitter", "اكس"], "https://x.com"),
+    (["تيك توك", "tiktok"], "https://www.tiktok.com"),
+    (["المصحف", "القران", "quran"], "https://quran.com"),
+    (["الاذاعه", "الراديو", "radio"], "https://www.masrawy.com/radio"),
+    (["vlc", "في ال سي", "المشغل", "مشغل الفيديو"], "vlc"),
+    (["الالعاب", "games"], "explorer shell:AppsFolder"),
+]
+
+APP_LABELS = {
+    "chrome": "كروم", "msedge": "إيدج", "firefox": "فايرفوكس", "notepad": "المفكرة",
+    "mspaint": "الرسام", "calc": "الآلة الحاسبة", "ms-settings:": "الإعدادات",
+    "explorer": "الملفات", "cmd": "الموجه", "winword": "وورد", "excel": "إكسل",
+    "powerpnt": "باوربوينت", "outlook": "الأوت لوك", "whatsapp:": "واتساب",
+    "tg:": "تلجرام", "vlc": "VLC",
+}
+
+
+class AppLauncher(object):
+    def __init__(self, cfg, speaker):
+        self.cfg = cfg
+        self.speaker = speaker
+        self._shortcuts = None
+
+    def _start_menu(self):
+        if self._shortcuts is not None:
+            return self._shortcuts
+        found = []
+        roots = []
+        if IS_WIN:
+            for env in ("APPDATA", "PROGRAMDATA"):
+                base = os.environ.get(env)
+                if base:
+                    roots.append(Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+        for root in roots:
+            try:
+                for p in root.rglob("*"):
+                    if p.suffix.lower() in (".lnk", ".url"):
+                        found.append(p)
+            except Exception:
+                pass
+        self._shortcuts = found
+        log("start menu shortcuts: %d" % len(found))
+        return found
+
+    def _match_shortcut(self, query):
+        import difflib
+        q = normalize_ar(query)
+        if not q:
+            return None
+        best = None
+        best_score = 0.0
+        for p in self._start_menu():
+            name = normalize_ar(p.stem)
+            if not name:
+                continue
+            if q in name or strip_al(q) in name:
+                score = 0.95 + min(len(q), 10) / 1000.0
+            else:
+                score = difflib.SequenceMatcher(None, q, name).ratio()
+            if score > best_score:
+                best_score = score
+                best = p
+        if best is not None and best_score >= 0.68:
+            log("shortcut match %r → %s (%.2f)" % (query, best, best_score))
+            return best
+        return None
+
+    def open(self, raw_name):
+        name = normalize_ar(raw_name)
+        for prefix in ("برنامج", "تطبيق", "موقع"):
+            if name.startswith(prefix + " "):
+                name = name[len(prefix) + 1:].strip()
+        if not name:
+            self.speaker.say("أفتح إيه؟ قول الاسم بعد كلمة افتح.")
+            return
+        target = None
+        # 1) جدول الأسماء المعروفة
+        for aliases, cmd in APPS:
+            for a in aliases:
+                an = normalize_ar(a)
+                if an and (an == name or an == strip_al(name) or strip_al(an) == strip_al(name)
+                           or (len(an) > 3 and an in name)):
+                    target = cmd
+                    break
+            if target:
+                break
+        # 2) لينك
+        if not target and re.match(r"^https?://", raw_name.strip()):
+            target = raw_name.strip()
+        # 3) اختصارات قائمة ابدأ
+        if not target:
+            sc = self._match_shortcut(raw_name)
+            if sc is not None:
+                try:
+                    os.startfile(str(sc))
+                    self.speaker.say("بفتح %s" % sc.stem)
+                    return
+                except Exception as e:
+                    log("startfile failed: %s" % e)
+        # 4) exe في PATH
+        if not target:
+            import shutil
+            exe = shutil.which(name) or shutil.which(raw_name.strip())
+            if exe:
+                target = exe
+        if not target:
+            self.speaker.say("مش لاقية برنامج اسمه %s. قول «إيه البرامج» وأنا أقولك اللي أعرفه." % raw_name)
+            return
+        try:
+            if target.startswith("http") or target.endswith(":"):
+                os.startfile(target)
+            else:
+                os.startfile(target)
+            label = APP_LABELS.get(target, raw_name)
+            self.speaker.say("بفتح %s" % label)
+            log("opened %s → %s" % (raw_name, target))
+        except Exception as e:
+            log("open failed %s: %s" % (target, e))
+            try:
+                subprocess.Popen(["cmd", "/c", "start", "", target], shell=False)
+                self.speaker.say("بفتح %s" % raw_name)
+            except Exception as e2:
+                log("open fallback failed: %s" % e2)
+                self.speaker.say("معرفتش أفتح %s" % raw_name)
+
+    def list_apps(self):
+        names = []
+        seen = set()
+        for aliases, cmd in APPS:
+            if cmd.startswith("http") or cmd in seen:
+                continue
+            seen.add(cmd)
+            names.append(aliases[0])
+        self.speaker.say("أعرف أفتح: " + "، ".join(names) + ".")
+
+
+# ---------------------------------------------------------------- العقل: فهم الأوامر
+
+PUNCT = {
+    "نقطه": ".", "نقطه جديده": ".", "فاصله": "،", "علامه استفهام": "؟",
+    "علامه تعجب": "!", "نقطتين": ":", "شرطه": "-", "قوس": "(", "قوسين": ")",
+    "سطر جديد": "\n", "سطرين": "\n\n", "مسافه": " ", "سطر": "\n",
+}
+
+DICTATION_END = ("خلص", "خلصت", "قف الكتابه", "وقف الكتابه", "بس كده", "انتهيت",
+                 "ستوب", "خلاص كده", "تمام كده", "كفايه", "كفايه كده", "وقفي الكتابه")
+
+READ_SCREEN_WORDS = ("اقرا الشاشه", "اقرا لي الشاشه", "اقرالي الشاشه", "ايه علي الشاشه",
+                     "ايه اللي علي الشاشه", "الشاشه", "النافذه", "اقرا الصفحه", "اقرا",
+                     "وين انا", "شوف الشاشه", "اقرا التركيز", "اقرا السطر")
+
+EXIT_RE = re.compile(r"^(?:اقفل|اغلق|قفل|اقفلي|اغلقي)\s+(?:عيون|البرنامج|عين)$|^(?:اخرج|خروج|اقفل خالص)$")
+OPEN_RE = re.compile(r"^(?:افتح|افتحلي|افتح لي|شغل|شغلي|شغليلي|نادي|ناديللي|هات)\s+(.+)$")
+DICTATE_RE = re.compile(r"^(?:اكتب لي|اكتب لى|اكتبلي|اكتبي|اكتب|املالي|املي|املا|سجلي|سجل)\s*(.*)$")
+DICTATE_RAW_RE = re.compile(r"^\s*(?:اكتب\s+لي|اكتب\s+لى|اكتبلي|اكتبي|اكتب|املالي|املي|املا|سجلي|سجل)\s+(.+)$")
+
+
+class Brain(object):
+    def __init__(self, cfg, speaker, typer, screen, launcher):
+        self.cfg = cfg
+        self.speaker = speaker
+        self.typer = typer
+        self.screen = screen
+        self.launcher = launcher
+        self.dictating = False
+        self.last_typed = ""
+        self.last_spoken = ""
+        self.quit = threading.Event()
+
+    # ---------- helpers
+    def say(self, text, clear=False):
+        self.last_spoken = text
+        self.speaker.say(text, clear=clear)
+
+    def speak_text(self, text):
+        """كلام نص طويل على أجزاء."""
+        for i, chunk in enumerate(split_for_speech(text)):
+            self.speaker.say(chunk)
+
+    # ---------- entry
+    def handle(self, raw):
+        raw = (raw or "").strip()
+        if not raw:
+            return
+        text = normalize_ar(raw)
+        if not text:
+            return
+        forced = False
+        wake = normalize_ar(self.cfg.get("wake_word", ""))
+        if wake and wake in text:
+            forced = True
+            text = normalize_ar(text.replace(wake, " "))
+        if self.dictating:
+            self._handle_dictation(text, raw)
+            return
+        self._handle_command(text, raw, forced)
+
+    # ---------- dictation
+    def _dictation_text(self, raw):
+        words = raw.split()
+        out = ""
+        i = 0
+        while i < len(words):
+            matched = False
+            for n in (3, 2, 1):
+                if i + n <= len(words):
+                    phrase = normalize_ar(" ".join(words[i:i + n]))
+                    if phrase in PUNCT:
+                        sym = PUNCT[phrase]
+                        if sym in (".", "،", "؟", "!", ":", ")"):
+                            out = out.rstrip() + sym
+                        elif sym == "(":
+                            out = out.rstrip() + " ("
+                        elif sym in ("\n", "\n\n"):
+                            out = out.rstrip() + sym
+                        else:
+                            out = out.rstrip() + sym
+                        i += n
+                        matched = True
+                        break
+            if matched:
+                continue
+            w = words[i]
+            if out and not out.endswith((" ", "\n", "(")):
+                out += " "
+            out += w
+            i += 1
+        return out.strip(" ")
+
+    def _handle_dictation(self, text, raw):
+        if text in DICTATION_END or text.startswith("خلص"):
+            self.dictating = False
+            self.say("تمام، قفلت الكتابة.")
+            return
+        if text.startswith("اسكت") or text == "بس":
+            self.speaker.clear()
+            return
+        if "اقرا اللي كتبت" in text or "اقرا اللي كتبته" in text or text == "اقرا النص":
+            if self.last_typed:
+                self.speak_text(self.last_typed)
+            else:
+                self.say("لسه مكتبتش حاجة.")
+            return
+        if text in ("الغاء", "تراجع", "الغي"):
+            self.typer.undo()
+            self.say("مسحت آخر حاجة.", clear=True)
+            return
+        if text in ("امسح", "امسح حرف"):
+            self.typer.backspace(1)
+            return
+        if text in ("امسح كلمه", "امسح كلمة"):
+            self.typer.backspace_word(1)
+            return
+        body = self._dictation_text(raw)
+        if not body:
+            return
+        tail = "" if body.endswith("\n") else " "
+        self.typer.type_text(body + tail)
+        self.last_typed = (self.last_typed + " " + body).strip() if self.last_typed else body
+
+    # ---------- commands
+    def _handle_command(self, text, raw, forced):
+        if EXIT_RE.search(text) or text in ("اخرج", "خروج"):
+            self.say("تمام، هقفل عيون. تصبح على خير يا عم وفيق.")
+            time.sleep(0.2)
+            self.quit.set()
+            return
+        if text in ("اسكت", "اسكتي", "بس", "هدوء", "اقطع", "وقف", "قفي", "بلاش كلام"):
+            self.speaker.clear()
+            return
+        if text in ("تاني", "كرري", "قولي تاني", "اعدي"):
+            if self.last_spoken:
+                self.say(self.last_spoken)
+            return
+        if "اقرا اللي كتبت" in text or "اقرا اللي كتبته" in text:
+            if self.last_typed:
+                self.speak_text(self.last_typed)
+            else:
+                self.say("لسه مكتبتش حاجة.")
+            return
+        if any(w in text for w in ("سامعاني", "الميكروفون شغال", "انت سامعاني", "بتسمعيني")):
+            self.say("أيوه، سامعاك كويس.")
+            return
+        if "الحافظه" in text and "اقرا" in text:
+            try:
+                import pyperclip
+                val = (pyperclip.paste() or "").strip()
+            except Exception:
+                val = ""
+            if val:
+                self.speak_text(val)
+            else:
+                self.say("الحافظة فاضية.")
+            return
+        if text in ("اكتب حرف حرف", "اكتب بالحروف"):
+            self.cfg["type_method"] = "unicode"
+            save_config(self.cfg)
+            self.say("تمام، هكتب حرف حرف.")
+            return
+        if text in ("اكتب بالحافظه", "اكتب باللصق"):
+            self.cfg["type_method"] = "clipboard"
+            save_config(self.cfg)
+            self.say("تمام، هكتب بالحافظة.")
+            return
+        if text in ("ايه البرامج", "البرامج", "ايه اللي تعرفي تفتحيه", "قائمة البرامج"):
+            self.launcher.list_apps()
+            return
+        if any(w in text for w in ("مساعده", "ساعدني", "الاوامر", "بتعملي ايه", "تعملي ايه",
+                                   "ايه اللي بتعرفي تعمليه", "اوامرك")):
+            self.help()
+            return
+
+        m = DICTATE_RE.match(text)
+        if m:
+            rest = m.group(1).strip()
+            self.dictating = True
+            m_raw = DICTATE_RAW_RE.match(raw)
+            if m_raw:
+                rest = m_raw.group(1).strip()
+            if rest:
+                body = self._dictation_text(rest)
+                if body:
+                    self.typer.type_text(body + ("" if body.endswith("\n") else " "))
+                    self.last_typed = body
+            self.say("مستعدة، اتكلم وأنا بكتب. ولما تخلص قول: خلص.", clear=True)
+            return
+
+        m = OPEN_RE.match(text)
+        if m:
+            self.launcher.open(m.group(1).strip())
+            return
+
+        if "هجري" in text:
+            h = hijri_words()
+            self.say(h or "معرفتش أحسب التاريخ الهجري.")
+            return
+        if ("تاريخ" in text or "النهارده" in text or "اليوم" in text) and "الساعه" not in text:
+            self.say("%s، %s" % (date_words(), hijri_words()))
+            return
+        if "الساعه" in text or "الوقت" in text or "كام ساعه" in text:
+            self.say("%s، %s" % (time_words(), date_words()))
+            return
+
+        if any(text.startswith(w) or w in text for w in READ_SCREEN_WORDS):
+            focus_only = "السطر" in text or "التركيز" in text
+            try:
+                content = self.screen.read(focus_only=focus_only)
+            except Exception as e:
+                log("screen read error: %s" % traceback.format_exc())
+                content = "حصلت مشكلة وأنا بقرا الشاشة."
+            self.speak_text(content)
+            return
+
+        if forced:
+            self.say("مش فاهمة الأمر ده. قول «مساعده» وأنا أقولك الأوامر.")
+
+    def help(self):
+        self.say("أنا عيون. تقدر تقولي: اكتب، وبعدها اتكلم وأنا بكتب في أي مكان. "
+                 "اقرا الشاشة، أقرا لك اللي قدامك. افتح كروم، أو أي برنامج. "
+                 "الساعة كام، أو التاريخ. اسكت، عشان أسكت. اقفل عيون، عشان أقفل. "
+                 "وقول «مساعده» في أي وقت تسمع ده تاني.")
+
+
+# ---------------------------------------------------------------- التشغيل
+
+def single_instance_ok():
+    if not IS_WIN:
+        return True
+    try:
+        import ctypes
+        ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\EyounWafiqSingleInstance")
+        return ctypes.windll.kernel32.GetLastError() != 183
+    except Exception:
+        return True
+
+
+def selftest(cfg):
+    import importlib
+    checks = [
+        ("edge-tts", "edge_tts"), ("speech_recognition", "speech_recognition"),
+        ("sounddevice", "sounddevice"), ("numpy", "numpy"), ("uiautomation", "uiautomation"),
+        ("pycaw", "pycaw"), ("pyperclip", "pyperclip"), ("miniaudio", "miniaudio"),
+    ]
+    results = []
+    for label, mod in checks:
+        try:
+            importlib.import_module(mod)
+            results.append((label, True))
+        except Exception as e:
+            results.append((label, False))
+            log("selftest missing %s: %s" % (label, e))
+    sp = Speaker(cfg)
+    try:
+        sp._speak_online("اختبار الصوت")
+        results.append(("tts_online", True))
+    except Exception as e:
+        results.append(("tts_online", False))
+        log("selftest tts failed: %s" % e)
+    try:
+        import sounddevice as sd
+        with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=BLOCK) as st:
+            st.read(BLOCK)
+        results.append(("microphone", True))
+    except Exception as e:
+        results.append(("microphone", False))
+        log("selftest mic failed: %s" % e)
+    ok = [k for k, v in results if v]
+    bad = [k for k, v in results if not v]
+    log("SELFTEST ok=%s bad=%s" % (ok, bad))
+    msg = "الفحص: %d تمام" % len(ok)
+    if bad:
+        msg += "، وفيه %d مش شغال: %s" % (len(bad), "، ".join(bad))
+    sp._speak_text(msg) if not bad else sapi_speak(msg)
+    return 0 if not bad else 1
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cfg = load_config()
+    if "--version" in argv:
+        print("%s %s" % (APP_NAME, VERSION))
+        return 0
+    if "--say" in argv:
+        i = argv.index("--say")
+        text = argv[i + 1] if i + 1 < len(argv) else ""
+        if text:
+            sp = Speaker(cfg)
+            sp._speak_text(text)
+        return 0
+    if "--selftest" in argv:
+        return selftest(cfg)
+
+    if not single_instance_ok():
+        log("another instance is running")
+        speak_blocking_simple("عيون شغالة أصلاً يا عم وفيق.")
+        return 0
+
+    log("=== %s %s starting on %s ===" % (APP_NAME, VERSION, sys.platform))
+    speaker = Speaker(cfg)
+    typer = Typer(cfg)
+    screen = ScreenReader(cfg)
+    launcher = AppLauncher(cfg, speaker)
+    brain = Brain(cfg, speaker, typer, screen, launcher)
+
+    audio_q = queue.Queue()
+    listener = Listener(cfg, speaker, audio_q)
+    recognizer = Recognizer(cfg, speaker, audio_q, brain)
+
+    speaker.start()
+    time.sleep(0.2)
+    listener.start()
+    recognizer.start()
+
+    greeting = "أهلاً يا عم وفيق، أنا عيون. جاهزة أسمعك."
+    first = not (APP_DIR / "first_run_done").is_file()
+    speaker.say(greeting)
+    if first:
+        time.sleep(0.5)
+        brain.help()
+        try:
+            APP_DIR.mkdir(parents=True, exist_ok=True)
+            (APP_DIR / "first_run_done").write_text(datetime.now().isoformat(), encoding="utf-8")
+        except Exception:
+            pass
+
+    try:
+        while not brain.quit.is_set():
+            time.sleep(0.4)
+    except KeyboardInterrupt:
+        log("interrupted")
+    log("shutting down")
+    listener.shutdown()
+    recognizer.shutdown()
+    speaker.shutdown()
+    time.sleep(1.0)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        err = traceback.format_exc()
+        log("FATAL: " + err)
+        try:
+            speak_blocking_simple("حصلت مشكلة في عيون، والتفاصيل اتسجلت في ملف اللوج.")
+        except Exception:
+            pass
+        sys.exit(1)

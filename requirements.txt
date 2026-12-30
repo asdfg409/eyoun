@@ -1,0 +1,9 @@
+edge-tts
+SpeechRecognition
+sounddevice
+numpy
+uiautomation
+pycaw
+comtypes
+pyperclip
+miniaudio
