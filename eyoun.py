@@ -30,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "عيون"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 IS_WIN = sys.platform.startswith("win")
 
 if IS_WIN:
@@ -362,6 +362,7 @@ if IS_WIN:
     VK_UP = 0x26
     VK_DOWN = 0x28
     VK_ESC = 0x1B
+    VK_SPACE = 0x20
 
     def send_unicode(text):
         """كتابة النص حرف حرف عن طريق SendInput (بيخلي NVDA يقرا الحروف)."""
@@ -450,6 +451,7 @@ else:  # غير ويندوز: بدائل بسيطة عشان الاختبارا�
     VK_UP = 0x26
     VK_DOWN = 0x28
     VK_ESC = 0x1B
+    VK_SPACE = 0x20
 
     def send_unicode(text):
         raise RuntimeError("غير مدعوم على غير ويندوز")
@@ -999,6 +1001,68 @@ class ScreenReader(object):
             if ct in ("DocumentControl", "PaneControl", "GroupControl", "ListControl"):
                 self._walk(ch, out, budget, depth + 1)
 
+    UI_NOISE = ("الرئيسية", "Shorts", "اشتراكات", "سجل المشاهدة", "تسجيل الدخول",
+                "الإعدادات", "المزيد", "إظهار المزيد", "تخطي", "إلغاء", "اشترك",
+                "أعجبني", "مشاركة", "حفظ", "بحث", "الإشعارات", "إنشاء")
+
+    def collect_clickable(self, limit=400):
+        auto = self._uia()
+        win = auto.GetForegroundControl()
+        out = []
+
+        def walk(ctrl, depth=0):
+            if depth > 7 or len(out) >= limit:
+                return
+            try:
+                children = ctrl.GetChildren()
+            except Exception:
+                return
+            for ch in children:
+                if len(out) >= limit:
+                    return
+                try:
+                    ct = ch.ControlTypeName
+                    nm = (ch.Name or "").strip()
+                except Exception:
+                    continue
+                if nm and ct in ("HyperlinkControl", "ListItemControl", "TextControl",
+                                 "ButtonControl", "DataItemControl", "GroupControl"):
+                    out.append((ct, nm, ch))
+                walk(ch, depth + 1)
+
+        walk(win)
+        return out
+
+    def video_titles(self, limit=10):
+        titles = []
+        seen = set()
+        for ct, nm, ch in self.collect_clickable():
+            n = normalize_ar(nm)
+            if len(nm) < 12 or len(nm) > 160:
+                continue
+            if any(x and normalize_ar(x) in n for x in self.UI_NOISE):
+                continue
+            if n in seen:
+                continue
+            seen.add(n)
+            titles.append((nm, ch))
+            if len(titles) >= limit:
+                break
+        return titles
+
+    @staticmethod
+    def click_item(ctrl):
+        try:
+            ctrl.GetInvokePattern().Invoke()
+            return True
+        except Exception:
+            pass
+        try:
+            ctrl.Click()
+            return True
+        except Exception:
+            return False
+
     def read(self, focus_only=False):
         auto = self._uia()
         max_chars = int(self.cfg.get("screen_max_chars", 2500))
@@ -1082,50 +1146,120 @@ def split_for_speech(text, size=260):
 # ---------------------------------------------------------------- فتح البرامج
 
 APPS = [
-    (["كروم", "جوجل كروم", "جوجل", "chrome", "google"], "chrome"),
-    (["نت", "الانترنت", "انترنت", "المتصفح", "متصفح", "الويب"], "https://www.google.com"),
-    (["nvda", "الناطق", "ناطق", "قارئ الشاشه"], "NVDA"),
-    (["ادج", "ايدج", "مايكروسوفت ادج", "edge", "browser"], "msedge"),
-    (["فايرفوكس", "فيرفوكس", "firefox"], "firefox"),
-    (["نوت باد", "المفكره", "دفتر", "مفكره", "notepad"], "notepad"),
-    (["الرسام", "بينت", "paint", "رسام"], "mspaint"),
-    (["الاله الحاسبه", "الحاسبه", "حاسبه", "كالكوليتور", "calculator", "calc"], "calc"),
-    (["الاعدادات", "الضبط", "settings"], "ms-settings:"),
-    (["الملفات", "مستكشف الملفات", "explorer", "الويندوز", "الدرايفات", "البارتشنات"], "explorer"),
-    (["الموجه", "الكوماند", "موجه الاوامر", "التيرمنال", "cmd", "powershell", "command"], "cmd"),
-    (["وورد", "الوورد", "مايكروسوفت وورد", "word"], "winword"),
-    (["اكسل", "الاكسل", "اكسيل", "excel"], "excel"),
-    (["باوربوينت", "العرض", "powerpoint"], "powerpnt"),
-    (["اوت لوك", "الاوت لوك", "outlook", "الميل"], "outlook"),
-    (["الواتس", "واتساب", "واتس", "whatsapp"], "whatsapp:"),
-    (["التلجرام", "تليجرام", "telegram"], "tg:"),
-    (["الفيسبوك", "فيس بوك", "facebook"], "https://www.facebook.com"),
-    (["يوتيوب", "اليوتيوب", "youtube"], "https://www.youtube.com"),
-    (["جيميل", "الجيميل", "البريد", "الميل", "gmail"], "https://mail.google.com"),
-    (["جيت هاب", "جيتهاب", "github"], "https://github.com"),
-    (["انستجرام", "انستقرام", "instagram"], "https://www.instagram.com"),
-    (["تويتر", "twitter", "اكس"], "https://x.com"),
-    (["تيك توك", "tiktok"], "https://www.tiktok.com"),
-    (["المصحف", "القران", "quran"], "https://quran.com"),
-    (["الاذاعه", "الراديو", "radio"], "https://www.masrawy.com/radio"),
-    (["vlc", "في ال سي", "المشغل", "مشغل الفيديو"], "vlc"),
-    (["الالعاب", "games"], "explorer shell:AppsFolder"),
+    (("كروم", "جوجل كروم", "جوجل", "chrome", "google"), "exe", "chrome.exe"),
+    (("ادج", "ايدج", "مايكروسوفت ادج", "edge", "browser"), "exe", "msedge.exe"),
+    (("فايرفوكس", "فيرفوكس", "firefox"), "exe", "firefox.exe"),
+    (("نوت باد", "المفكره", "دفتر", "مفكره", "notepad"), "exe", "notepad.exe"),
+    (("الرسام", "بينت", "paint", "رسام"), "exe", "mspaint.exe"),
+    (("الاله الحاسبه", "الحاسبه", "حاسبه", "كالكوليتور", "calculator", "calc"), "exe", "calc.exe"),
+    (("وورد", "الوورد", "مايكروسوفت وورد", "word"), "exe", "WINWORD.EXE"),
+    (("اكسل", "الاكسل", "اكسيل", "excel"), "exe", "EXCEL.EXE"),
+    (("باوربوينت", "العرض", "powerpoint"), "exe", "POWERPNT.EXE"),
+    (("اوت لوك", "الاوت لوك", "outlook"), "exe", "OUTLOOK.EXE"),
+    (("التلجرام", "تليجرام", "telegram"), "exe", "Telegram.exe"),
+    (("الواتس", "واتساب", "واتس", "whatsapp"), "exe", "WhatsApp.exe"),
+    (("vlc", "في ال سي", "المشغل", "مشغل الفيديو"), "exe", "vlc.exe"),
+    (("الملفات", "مستكشف الملفات", "explorer", "الويندوز", "الدرايفات"), "exe", "explorer.exe"),
+    (("الموجه", "الكوماند", "موجه الاوامر", "التيرمنال", "cmd"), "exe", "cmd.exe"),
+    (("nvda", "الناطق", "ناطق", "قارئ الشاشه"), "special", "nvda"),
+    (("عيون", "عين", "eyoun"), "special", "self"),
+    (("الاعدادات", "الضبط", "settings"), "protocol", "ms-settings:"),
+    (("نت", "الانترنت", "انترنت", "المتصفح", "متصفح", "الويب"), "url", "https://www.google.com"),
+    (("يوتيوب", "اليوتيوب", "youtube"), "url", "https://www.youtube.com"),
+    (("الفيسبوك", "فيس بوك", "facebook"), "url", "https://www.facebook.com"),
+    (("جيميل", "الجيميل", "البريد", "الميل", "gmail"), "url", "https://mail.google.com"),
+    (("جيت هاب", "جيتهاب", "github"), "url", "https://github.com"),
+    (("انستجرام", "انستقرام", "instagram"), "url", "https://www.instagram.com"),
+    (("تويتر", "twitter", "اكس"), "url", "https://x.com"),
+    (("تيك توك", "tiktok"), "url", "https://www.tiktok.com"),
+    (("المصحف", "القران", "quran"), "url", "https://quran.com"),
 ]
 
 APP_LABELS = {
-    "chrome": "كروم", "msedge": "إيدج", "firefox": "فايرفوكس", "notepad": "المفكرة",
-    "mspaint": "الرسام", "calc": "الآلة الحاسبة", "ms-settings:": "الإعدادات",
-    "explorer": "الملفات", "cmd": "الموجه", "winword": "وورد", "excel": "إكسل",
-    "powerpnt": "باوربوينت", "outlook": "الأوت لوك", "whatsapp:": "واتساب",
-    "tg:": "تلجرام", "vlc": "VLC",
+    "chrome.exe": "كروم", "msedge.exe": "إيدج", "firefox.exe": "فايرفوكس",
+    "notepad.exe": "المفكرة", "mspaint.exe": "الرسام", "calc.exe": "الآلة الحاسبة",
+    "explorer.exe": "الملفات", "cmd.exe": "الموجه", "WINWORD.EXE": "وورد",
+    "EXCEL.EXE": "إكسل", "POWERPNT.EXE": "باوربوينت", "OUTLOOK.EXE": "الأوت لوك",
+    "Telegram.exe": "تلجرام", "WhatsApp.exe": "واتساب", "vlc.exe": "VLC",
+    "ms-settings:": "الإعدادات",
 }
+
+# مسارات معروفة بنجرّبها لو الريجستري وقائمة ابدأ فشلوا
+KNOWN_PATHS = {
+    "chrome.exe": [
+        r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+        r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+        r"%LocalAppData%\Google\Chrome\Application\chrome.exe",
+    ],
+    "msedge.exe": [
+        r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+        r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe",
+    ],
+    "firefox.exe": [
+        r"%ProgramFiles%\Mozilla Firefox\firefox.exe",
+        r"%ProgramFiles(x86)%\Mozilla Firefox\firefox.exe",
+    ],
+    "WINWORD.EXE": [
+        r"%ProgramFiles%\Microsoft Office\root\Office16\WINWORD.EXE",
+        r"%ProgramFiles(x86)%\Microsoft Office\root\Office16\WINWORD.EXE",
+        r"%ProgramFiles%\Microsoft Office\Office16\WINWORD.EXE",
+    ],
+    "EXCEL.EXE": [
+        r"%ProgramFiles%\Microsoft Office\root\Office16\EXCEL.EXE",
+        r"%ProgramFiles(x86)%\Microsoft Office\root\Office16\EXCEL.EXE",
+        r"%ProgramFiles%\Microsoft Office\Office16\EXCEL.EXE",
+    ],
+    "POWERPNT.EXE": [
+        r"%ProgramFiles%\Microsoft Office\root\Office16\POWERPNT.EXE",
+        r"%ProgramFiles(x86)%\Microsoft Office\root\Office16\POWERPNT.EXE",
+    ],
+    "OUTLOOK.EXE": [
+        r"%ProgramFiles%\Microsoft Office\root\Office16\OUTLOOK.EXE",
+        r"%ProgramFiles(x86)%\Microsoft Office\root\Office16\OUTLOOK.EXE",
+    ],
+    "Telegram.exe": [
+        r"%AppData%\Telegram Desktop\Telegram.exe",
+        r"%LocalAppData%\Telegram Desktop\Telegram.exe",
+        r"%ProgramFiles%\Telegram Desktop\Telegram.exe",
+    ],
+    "WhatsApp.exe": [
+        r"%LocalAppData%\WhatsApp\WhatsApp.exe",
+        r"%ProgramFiles%\WhatsApp\WhatsApp.exe",
+    ],
+    "vlc.exe": [
+        r"%ProgramFiles%\VideoLAN\VLC\vlc.exe",
+        r"%ProgramFiles(x86)%\VideoLAN\VLC\vlc.exe",
+    ],
+}
+
+OFFICE_GLOBS = {
+    "WINWORD.EXE": (r"%ProgramFiles%\Microsoft Office\root\Office*", "WINWORD.EXE"),
+    "EXCEL.EXE": (r"%ProgramFiles%\Microsoft Office\root\Office*", "EXCEL.EXE"),
+    "POWERPNT.EXE": (r"%ProgramFiles%\Microsoft Office\root\Office*", "POWERPNT.EXE"),
+    "OUTLOOK.EXE": (r"%ProgramFiles%\Microsoft Office\root\Office*", "OUTLOOK.EXE"),
+}
+
+APP_PATHS_ROOTS = (
+    ("HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"),
+    ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"),
+    ("HKLM", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths"),
+)
 
 
 class AppLauncher(object):
+    """فتح البرامج: App Paths في الريجستري، وبعده مسارات معروفة، وقائمة ابدأ،
+    وبعده PATH، وبعدهم cmd start. وكل محاولة بتتسجل في اللوج وبنتحقق من النتيجة."""
+
     def __init__(self, cfg, speaker):
         self.cfg = cfg
         self.speaker = speaker
         self._shortcuts = None
+        self.last_report = []
+
+    # ------------------------------------------------ أدوات
+    @staticmethod
+    def _expand(path):
+        return os.path.expandvars(os.path.expanduser(path))
 
     def _start_menu(self):
         if self._shortcuts is not None:
@@ -1167,85 +1301,108 @@ class AppLauncher(object):
                 best_score = score
                 best = p
         if best is not None and best_score >= 0.68:
-            log("shortcut match %r → %s (%.2f)" % (query, best, best_score))
             return best
         return None
 
-    def launch_self(self):
+    def _app_paths(self, exe):
+        """مسار البرنامج من App Paths في الريجستري."""
+        if not IS_WIN:
+            return None
         try:
-            subprocess.Popen([_pythonw_path(), str(Path(__file__).resolve())],
-                             cwd=str(APP_DIR), close_fds=True)
-            log("self launch requested")
-        except Exception as e:
-            log("self launch failed: %s" % e)
-            self.speaker.say("عيون شغالة أصلاً.")
-
-    def open(self, raw_name):
-        name = normalize_ar(raw_name)
-        if strip_al(name) in ("عيون", "عين", "eyoun", "eyoun app"):
-            self.launch_self()
-            return
-        for prefix in ("برنامج", "تطبيق", "موقع"):
-            if name.startswith(prefix + " "):
-                name = name[len(prefix) + 1:].strip()
-        if not name:
-            self.speaker.say("أفتح إيه؟ قول الاسم بعد كلمة افتح.")
-            return
-        target = None
-        # 1) جدول الأسماء المعروفة
-        for aliases, cmd in APPS:
-            for a in aliases:
-                an = normalize_ar(a)
-                if an and (an == name or an == strip_al(name) or strip_al(an) == strip_al(name)
-                           or (len(an) > 3 and an in name)):
-                    target = cmd
-                    break
-            if target:
-                break
-        # 2) لينك
-        if not target and re.match(r"^https?://", raw_name.strip()):
-            target = raw_name.strip()
-        # 3) اختصارات قائمة ابدأ
-        if not target:
-            sc = self._match_shortcut(raw_name)
-            if sc is not None:
-                try:
-                    os.startfile(str(sc))
-                    self.speaker.say("بفتح %s" % sc.stem)
-                    return
-                except Exception as e:
-                    log("startfile failed: %s" % e)
-        # 4) exe في PATH
-        if not target:
-            import shutil
-            exe = shutil.which(name) or shutil.which(raw_name.strip())
-            if exe:
-                target = exe
-        if not target:
-            self.speaker.say("مش لاقية برنامج اسمه %s. قول «إيه البرامج» وأنا أقولك اللي أعرفه." % raw_name)
-            return
-        if target == "NVDA":
-            if self._start_nvda():
-                self.speaker.say("بفتح الناطق")
-            else:
-                self.speaker.say("الناطق مش لاقياه. يمكن يكون شغال أصلاً.")
-            return
-        try:
-            if target.startswith("http") or target.endswith(":"):
-                os.startfile(target)
-            else:
-                os.startfile(target)
-            label = APP_LABELS.get(target, raw_name)
-            self.speaker.say("بفتح %s" % label)
-            log("opened %s → %s" % (raw_name, target))
-        except Exception as e:
-            log("open failed %s: %s" % (target, e))
+            import winreg
+        except Exception:
+            return None
+        hives = {"HKCU": winreg.HKEY_CURRENT_USER, "HKLM": winreg.HKEY_LOCAL_MACHINE}
+        wanted = exe.lower()
+        stem = wanted[:-4] if wanted.endswith(".exe") else wanted
+        for hive_name, sub in APP_PATHS_ROOTS:
+            hive = hives[hive_name]
+            # 1) المفتاح بالاسم بالظبط
             try:
-                subprocess.Popen(["cmd", "/c", "start", "", target], shell=False)
-                self.speaker.say("بفتح %s" % raw_name)
+                k = winreg.OpenKey(hive, sub + "\\" + exe)
+                v, _ = winreg.QueryValueEx(k, "")
+                p = self._expand(str(v).strip('"'))
+                if p and Path(p).is_file():
+                    return p
+            except Exception:
+                pass
+            # 2) لف على المفاتيح وشوف مين اسمه قريب
+            try:
+                k = winreg.OpenKey(hive, sub)
+                n = winreg.QueryInfoKey(k)[0]
+                for i in range(n):
+                    try:
+                        name = winreg.EnumKey(k, i)
+                    except Exception:
+                        continue
+                    nm = name.lower()
+                    if nm.endswith(".exe") and (nm[:-4] == stem or stem in nm[:-4]):
+                        try:
+                            kk = winreg.OpenKey(hive, sub + "\\" + name)
+                            v, _ = winreg.QueryValueEx(kk, "")
+                            p = self._expand(str(v).strip('"'))
+                            if p and Path(p).is_file():
+                                return p
+                        except Exception:
+                            continue
+            except Exception:
+                pass
+        return None
+
+    def _known_path(self, exe):
+        for raw in KNOWN_PATHS.get(exe, []):
+            p = self._expand(raw)
+            if p and Path(p).is_file():
+                return p
+        g = OFFICE_GLOBS.get(exe)
+        if g:
+            try:
+                import glob
+                for base in glob.glob(self._expand(g[0])):
+                    p = Path(base) / g[1]
+                    if p.is_file():
+                        return str(p)
+            except Exception:
+                pass
+        return None
+
+    def _spawn(self, target):
+        """تنفيذ الفتح نفسه. بيرجع (نجح؟، الخطأ)."""
+        try:
+            if re.match(r"^https?://", target, re.I) or re.match(r"^[a-z0-9+.\-]+:", target, re.I) \
+                    and not Path(target).is_file():
+                os.startfile(target)
+                return True, ""
+        except Exception as e:
+            return False, str(e)
+        try:
+            if Path(target).is_file():
+                os.startfile(target)
+                return True, ""
+        except Exception as e:
+            err = str(e)
+            try:
+                subprocess.Popen([target], close_fds=True)
+                return True, ""
             except Exception as e2:
-                log("open fallback failed: %s" % e2)
-                self.speaker.say("معرفتش أفتح %s" % raw_name)
+                return False, "%s / %s" % (err, e2)
+        try:
+            subprocess.Popen(["cmd", "/c", "start", "", target], shell=False)
+            return True, ""
+        except Exception as e:
+            return False, str(e)
+
+    def _process_running(self, exe):
+        """هل البرنامج شغال فعلاً؟ (بنتحقق بعد الفتح)"""
+        if not IS_WIN:
+            return None
+        try:
+            out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % exe, "/NH"],
+                                 capture_output=True, timeout=6)
+            text = (out.stdout or b"").decode("mbcs", "ignore").lower()
+            return exe.lower() in text
+        except Exception:
+            return None
 
     def _start_nvda(self):
         cands = []
@@ -1253,12 +1410,11 @@ class AppLauncher(object):
             base = os.environ.get(env)
             if base:
                 cands.append(Path(base) / "NVDA" / "nvda.exe")
-        cands.append(Path(os.environ.get("WINDIR", "C:\\Windows")) / "nvda.exe")
+        cands.append(Path(os.environ.get("WINDIR", r"C:\Windows")) / "nvda.exe")
         for c in cands:
             try:
                 if c.is_file():
                     subprocess.Popen([str(c)], close_fds=True)
-                    log("started NVDA from %s" % c)
                     return True
             except Exception as e:
                 log("nvda start failed %s: %s" % (c, e))
@@ -1271,13 +1427,161 @@ class AppLauncher(object):
                 pass
         return False
 
+    def launch_self(self):
+        try:
+            subprocess.Popen([_pythonw_path(), str(Path(__file__).resolve())],
+                             cwd=str(APP_DIR), close_fds=True)
+            log("self launch requested")
+        except Exception as e:
+            log("self launch failed: %s" % e)
+            self.speaker.say("عيون شغالة أصلاً.")
+
+    # ------------------------------------------------ الفتح
+    def _find_entry(self, name):
+        n = normalize_ar(name)
+        if not n:
+            return None
+        for aliases, kind, target in APPS:
+            for a in aliases:
+                an = normalize_ar(a)
+                if not an:
+                    continue
+                if an == n or an == strip_al(n) or strip_al(an) == strip_al(n):
+                    return (kind, target)
+                if len(an) > 3 and (an in n or strip_al(an) in strip_al(n)):
+                    return (kind, target)
+        return None
+
+    def open(self, raw_name, verbose=False):
+        """يفتح البرنامج ويقول بالظبط حصل إيه."""
+        name = normalize_ar(raw_name)
+        for prefix in ("برنامج", "تطبيق", "موقع", "صفحه"):
+            if name.startswith(prefix + " "):
+                name = name[len(prefix) + 1:].strip()
+        self.last_report = []
+        if not name:
+            self.speaker.say("أفتح إيه؟ قول الاسم بعد كلمة افتحي.")
+            return False
+        entry = self._find_entry(name)
+        ok, message = False, ""
+        if entry:
+            kind, target = entry
+            label = APP_LABELS.get(target, raw_name)
+            if kind == "special":
+                if target == "self":
+                    self.launch_self()
+                    return True
+                if target == "nvda":
+                    ok = self._start_nvda()
+                    message = "فتحت الناطق" if ok else "الناطق مش لاقياه، يمكن يكون شغال أصلاً"
+                    self._report(ok, message, verbose)
+                    return ok
+            elif kind == "url":
+                ok, err = self._spawn(target)
+                self.last_report.append(("url", target, ok, err))
+                message = ("فتحت %s" % raw_name) if ok else ("مقدرتش أفتح %s: %s" % (raw_name, err))
+                self._report(ok, message, verbose)
+                return ok
+            elif kind == "protocol":
+                ok, err = self._spawn(target)
+                self.last_report.append(("protocol", target, ok, err))
+                message = ("فتحت %s" % raw_name) if ok else ("مقدرتش أفتح %s: %s" % (raw_name, err))
+                self._report(ok, message, verbose)
+                return ok
+            elif kind == "exe":
+                ok, message = self._open_exe(target, label, verbose)
+                return ok
+        # مش في الجدول: نجرّب الاسم زي ما هو
+        exe = name if name.lower().endswith(".exe") else name + ".exe"
+        ok, message = self._open_exe(exe, raw_name, verbose, free_text=name)
+        return ok
+
+    def _report(self, ok, message, verbose):
+        log("open result: %s" % message)
+        self.speaker.say(message)
+
+    def _open_exe(self, exe, label, verbose=False, free_text=None):
+        attempts = []
+        tried = set()
+
+        def attempt(kind, target):
+            if not target or target in tried:
+                return False
+            tried.add(target)
+            ok, err = self._spawn(target)
+            attempts.append((kind, target, ok, err))
+            log("open %s → %s [%s] %s %s" % (exe, target, kind, "OK" if ok else "FAIL", err))
+            return ok
+
+        # 1) App Paths
+        p = self._app_paths(exe)
+        if p and attempt("app_paths", p):
+            return self._finish(exe, label, attempts, verbose)
+        # 2) مسارات معروفة
+        p = self._known_path(exe)
+        if p and attempt("known_path", p):
+            return self._finish(exe, label, attempts, verbose)
+        # 3) قائمة ابدأ
+        for q in ([Path(exe).stem] + ([free_text] if free_text else []) + [label]):
+            sc = self._match_shortcut(q)
+            if sc is not None and attempt("start_menu", str(sc)):
+                return self._finish(exe, label, attempts, verbose)
+        # 4) PATH
+        import shutil
+        w = shutil.which(exe) or shutil.which(Path(exe).stem)
+        if w and attempt("path", w):
+            return self._finish(exe, label, attempts, verbose)
+        # 5) cmd start
+        if attempt("cmd_start", exe):
+            return self._finish(exe, label, attempts, verbose)
+        # 6) لو الاسم حر: جرّب الاسم زي ما هو
+        if free_text and attempt("raw_name", free_text):
+            return self._finish(exe, label, attempts, verbose)
+
+        self.last_report = attempts
+        reason = ""
+        for kind, target, ok, err in attempts:
+            if err:
+                reason = err
+        msg = "حاولت أفتح %s ومقدرتش" % label
+        if reason:
+            msg += ". السبب: %s" % reason[:120]
+        msg += ". قولي اسم تاني أو افتحيه من قائمة ابدأ."
+        log("open failed for %s: %s" % (exe, attempts))
+        self.speaker.say(msg)
+        return False, msg
+
+    def _finish(self, exe, label, attempts, verbose):
+        self.last_report = attempts
+        last_kind = attempts[-1][0] if attempts else ""
+        # التحقق من العملية بيتعمل بس لما نكون عارفين اسم الـ exe بالظبط
+        running = None if last_kind in ("cmd_start", "start_menu", "raw_name") else \
+            self._process_running(exe)
+        if running is False:
+            # اتفتح أمر بس مفيش عملية — نقول بصراحة
+            msg = "جربت أفتح %s بس مش شايفها شغالة. ممكن تكون اتأخرت، أو محتاجة تتسطب." % label
+            log("open verify: %s not in tasklist" % exe)
+            self.speaker.say(msg)
+            return False, msg
+        if verbose:
+            lines = []
+            for kind, target, ok, err in attempts:
+                lines.append("%s: %s" % (kind, "نجح" if ok else "فشل"))
+            msg = "فتحت %s. المحاولات: %s." % (label, "، ".join(lines))
+            log("open verbose: %s" % msg)
+            self.speaker.say(msg)
+        else:
+            msg = "فتحت %s" % label
+            self.speaker.say(msg)
+        return True, msg
+
     def list_apps(self):
         names = []
         seen = set()
-        for aliases, cmd in APPS:
-            if cmd.startswith("http") or cmd in seen:
+        for aliases, kind, target in APPS:
+            if kind == "url" or target in seen:
                 continue
-            seen.add(cmd)
+            seen.add(target)
             names.append(aliases[0])
         self.speaker.say("أعرف أفتح: " + "، ".join(names) + ".")
 
@@ -1632,6 +1936,34 @@ class Brain(object):
             self.say("مستعدة، اتكلم وأنا بكتب. ولما تخلص قول: خلص.", clear=True)
             return
 
+        # --- فيديوهات يوتيوب
+        if any(w in text for w in ("اقرا الفيديوهات", "اقري الفيديوهات", "الفيديوهات اللي",
+                                   "قولي الفيديوهات", "اعرضي الفيديوهات", "اقرا فيديوهات")):
+            self.read_videos()
+            return
+        if "فيديو" in text:
+            if any(w in text for w in ("وقفي", "اوقف", "اوقفي", "اقفلي الفيديو", "بس الفيديو")):
+                self.press_key(VK_SPACE)
+                self.say("وقفت الفيديو.")
+                return
+            if any(w in text for w in ("كملي", "كمل", "شغلي الفيديو", "شغل الفيديو")) and \
+                    not re.search(r"فيديو\s+\S+", fem_normalize(text)):
+                self.press_key(VK_SPACE)
+                self.say("تمام، شغلت الفيديو.")
+                return
+            m = re.search(r"فيديو\s+(.+)$", fem_normalize(text))
+            if m:
+                self.play_video(m.group(1).strip())
+                return
+
+        # --- تشخيص: «جربي تفتحي كروم وقوليلي إيه حصل»
+        if any(w in text for w in ("جرب", "اختبر", "قوليلي ايه حصل", "ايه حصل")) and \
+                contains_any(text, OPEN_VERBS) and "ميكروفون" not in text:
+            name = extract_after_verb(text, OPEN_VERBS)
+            if name:
+                self.launcher.open(name, verbose=True)
+                return
+
         # --- فتح برنامج
         if contains_any(text, OPEN_VERBS):
             name = extract_after_verb(text, OPEN_VERBS)
@@ -1666,6 +1998,60 @@ class Brain(object):
 
         # --- مفيش فهم: نقول له هو سمع إيه بالظبط
         self.echo_unknown(raw)
+
+    def press_key(self, vk):
+        try:
+            send_key(vk)
+        except Exception as e:
+            log("press_key failed: %s" % e)
+
+    def read_videos(self):
+        try:
+            titles = self.screen.video_titles(10)
+        except Exception:
+            log("video_titles error: %s" % traceback.format_exc())
+            titles = []
+        if not titles:
+            self.say("مش لاقية فيديوهات في الصفحة. افتحي يوتيوب الأول، وبعدين قولي «اقري الفيديوهات».")
+            return
+        self.say("لقيت %d فيديو في الصفحة." % len(titles))
+        for i, (nm, _ctrl) in enumerate(titles, 1):
+            self.speaker.say("%d. %s" % (i, nm))
+
+    def play_video(self, name):
+        try:
+            titles = self.screen.video_titles(15)
+        except Exception:
+            log("video_titles error: %s" % traceback.format_exc())
+            titles = []
+        if not titles:
+            self.say("مش لاقية فيديوهات في الصفحة. افتحي يوتيوب الأول.")
+            return
+        nname = normalize_ar(name)
+        idx = None
+        for word, num in (("السادس", 6), ("الخامس", 5), ("الرابع", 4), ("التالت", 3),
+                          ("التاني", 2), ("الاول", 1)):
+            if word in nname:
+                idx = num
+                break
+        target = None
+        if idx:
+            if idx <= len(titles):
+                target = titles[idx - 1]
+        else:
+            for nm, ctrl in titles:
+                nn = normalize_ar(nm)
+                if nname and (nname in nn or nn in nname):
+                    target = (nm, ctrl)
+                    break
+        if not target:
+            self.say("مش لاقية الفيديو ده. قولي «اقري الفيديوهات» وأنا أقولك اللي موجود.")
+            return
+        ok = self.screen.click_item(target[1])
+        if ok:
+            self.say("بشغل %s" % target[0][:70])
+        else:
+            self.say("لاقيت الفيديو بس معرفتش أضغطه.")
 
     def echo_unknown(self, raw):
         """«سمعتك بتقول كذا» — أهم حاجة للتشخيص."""
