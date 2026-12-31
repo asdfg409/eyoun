@@ -82,17 +82,16 @@
 
 ## دعم البرنامج
 
-عيون مجاني، وهيفضل مجاني. لو حاب تدعمه، ده لينك إنستاباي:
+عيون مجاني، وهيفضل مجاني. لو حاب تدعمه:
 
-<https://ipn.eg/S/wafiq69/instapay/1r0fds>
+- إنستاباي: <https://ipn.eg/S/wafiq69/instapay/1r0fds>
+- فودافون كاش: [01022811433](tel:01022811433)
 
 الدعم اختياري تماماً، والبرنامج شغال بكل أوامره من غيره.
 
-ولو مش عندك حساب بنكي، اكتب في Issues أو ابعت رسالة، وأنا أبعتلك رقم المحفظة.
+**خد بالك:** الرقم ده متاح للدعم بس. لو حد كلّمك وقال إنه من فودافون أو من البنك وطلب منك كود أو PIN، ده نصب — اقفل. ولو حد قال إنه بعتلك فلوس بالغلط، متبعتش لأي رقم تاني قبل ما تتأكد من البنك.
 
-**خد بالك:** لو حد طلب منك ترجّع فلوس اتبعتت بالغلط، متبعتش لأي رقم تاني قبل ما تتأكد من البنك. ومتدّيش حد الـ PIN ولا أي كود.
-
-*Eyoun is free, and will stay free. If you would like to support it, this is the InstaPay link: <https://ipn.eg/S/wafiq69/instapay/1r0fds>. Supporting is entirely optional and every feature works without it. If you don't have a bank account, open an issue or send a message and I'll give you the wallet number. If anyone asks you to send money back because it was sent by mistake, do not send anything to another number before you check with your bank, and never give anyone your PIN or any code.*
+*Eyoun is free, and will stay free. If you would like to support it: InstaPay <https://ipn.eg/S/wafiq69/instapay/1r0fds>, or Vodafone Cash on [01022811433](tel:01022811433). Supporting is entirely optional and every feature works without it. That number is for support only: if anyone calls claiming to be from Vodafone or from the bank and asks for a code or a PIN, that is a scam, hang up. And if anyone says they sent you money by mistake, do not send anything to another number before you check with your bank.*
 
 ---
 
