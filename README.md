@@ -1,8 +1,12 @@
 # عيون — مساعد صوتي عربي لويندوز، للمكفوفين واللي مش بيستخدموا إيديهم
 
-**النسخة 0.56.0 — ٣١ ديسمبر ٢٠٢٦**
+**النسخة 0.56.1 — ٣١ ديسمبر ٢٠٢٦**
 
 برنامج واحد بيشتغل بالكلام بس: مفيش أزرار، مفيش اختصارات، مفيش ماوس، ومش محتاج تكتب مسار أي ملف.
+
+**صاحب الفكرة والبرنامج: وفيق طاهر** — مصري، كفيف، ومبتورة الذراعان. البرنامج اتعمل عشانه الأول، وبعدين اتنشر عشان أي حد محتاجه.
+
+*Created by Wafiq Taher (Egypt) — blind, and with both arms amputated. Built for himself first, then shared.*
 
 ---
 
@@ -72,7 +76,7 @@
 
 ## الأوامر
 
-في البرنامج قول: **«مساعدة»** — بتقولك الأقسام وأمثلة، و**«مساعدة كاملة»** بتقرا كل الأوامر قسم قسم، و**«كام أمر عندك»** بتقولك العدد الحقيقي (١٩٠ أمر، بـ ١٧٢٢ صيغة، في ٢٤ قسم في النسخة دي). الأوامر مش مكتوبة هنا عشان تتقرا بالصوت وهي بتتحدّث مع كل نسخة.
+في البرنامج قول: **«مساعدة»** — بتقولك الأقسام وأمثلة، و**«مساعدة كاملة»** بتقرا كل الأوامر قسم قسم، و**«كام أمر عندك»** بتقولك العدد الحقيقي (١٩١ أمر، بـ ١٧٣٤ صيغة، في ٢٤ قسم في النسخة دي). الأوامر مش مكتوبة هنا عشان تتقرا بالصوت وهي بتتحدّث مع كل نسخة.
 
 ---
 
@@ -80,11 +84,13 @@
 
 MIT — البرنامج مجاني، وتقدر تستخدمه وتنشره وتعدّله، بشرط إنك تحتفظ بنص الرخصة.
 
+حقوق النشر: **Copyright (c) 2026 وفيق طاهر (Wafiq Taher)** — النص الكامل في ملف [LICENSE](LICENSE).
+
 ---
 
 ## English (short)
 
-**Eyoun** is an Arabic voice assistant for Windows, built for blind users and people who cannot use their hands. Voice only: no buttons, no hotkeys, no mouse, and it never asks you to type a path. It speaks every answer and also writes it in a typing window.
+**Eyoun** is an Arabic voice assistant for Windows, built for blind users and people who cannot use their hands. Created by Wafiq Taher (Egypt) — blind, and with both arms amputated. Built for himself first, then shared. Voice only: no buttons, no hotkeys, no mouse, and it never asks you to type a path. It speaks every answer and also writes it in a typing window.
 
 - **Install:** download `repair.bat` ([Drive mirror](https://drive.usercontent.google.com/download?id=1TLpcUHlrLMYHycCeW_dBTLJrbQfRYBu2&export=download&confirm=t), [GitHub](https://github.com/asdfg409/eyoun/releases/latest/download/repair.bat)), double-click it, allow it to run, wait. It installs to `%LOCALAPPDATA%\Eyoun`.
 - **Works with no internet and no key:** clock and date, prayer times (computed locally), Hijri date, age, reminders and alarms, tasks, notes, shopping list, money maths and percentages, files and folders, screen reading, recording, screenshots, volume, battery, network state, clipboard, typing window, backups, self-test, usage stats and the full help catalogue.
