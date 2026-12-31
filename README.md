@@ -82,16 +82,23 @@
 
 ## دعم البرنامج
 
-عيون مجاني، وهيفضل مجاني. لو حاب تدعمه:
+عيون تعبت عشاني وعشانك. اتعملت الأول عشان واحد كفيف من غير إيدين يقدر يستخدم الكمبيوتر، وبعدها اتنشرت عشان كل اللي زيه.
 
-- إنستاباي: <https://ipn.eg/S/wafiq69/instapay/1r0fds>
-- فودافون كاش: [01022811433](tel:01022811433)
+لو حسّيت إنها فرقت معاك، تقدر تدعم استمرارها. مش مقابل، ومش شرط — بس عشان تفضل شغالة، وتبقى مجانية لأي حد محتاجها.
+
+**الاستمرار هو هدفنا، إلا أن يشاء الله.**
+
+- إنستاباي: https://ipn.eg/S/wafiq69/instapay/1r0fds
+- فودافون كاش: 01022811433
 
 الدعم اختياري تماماً، والبرنامج شغال بكل أوامره من غيره.
 
+ولو مش قادر تدعم، يكفيني دعوة لي ولأولادي بظهر الغيب.
+ولو قدرت، ادعي لكل المسلمين، ولكل المستضعفين في الأرض.
+
 **خد بالك:** الرقم ده متاح للدعم بس. لو حد كلّمك وقال إنه من فودافون أو من البنك وطلب منك كود أو PIN، ده نصب — اقفل. ولو حد قال إنه بعتلك فلوس بالغلط، متبعتش لأي رقم تاني قبل ما تتأكد من البنك.
 
-*Eyoun is free, and will stay free. If you would like to support it: InstaPay <https://ipn.eg/S/wafiq69/instapay/1r0fds>, or Vodafone Cash on [01022811433](tel:01022811433). Supporting is entirely optional and every feature works without it. That number is for support only: if anyone calls claiming to be from Vodafone or from the bank and asks for a code or a PIN, that is a scam, hang up. And if anyone says they sent you money by mistake, do not send anything to another number before you check with your bank.*
+*Eyoun was built for one blind man with no arms, then shared for everyone like him. If it made a difference for you, you can support it staying alive and free — never as a price, and never a condition. InstaPay: https://ipn.eg/S/wafiq69/instapay/1r0fds. Vodafone Cash: 01022811433. Support is optional; every feature works without it. And if you cannot support it, a prayer for me and my children in my absence is enough. And if you can, pray for all Muslims, and for everyone oppressed on this earth. That number is for support only: if anyone calls claiming to be from Vodafone or from the bank and asks for a code or a PIN, that is a scam, hang up. And if anyone says they sent you money by mistake, do not send anything to another number before you check with your bank.*
 
 ---
 
